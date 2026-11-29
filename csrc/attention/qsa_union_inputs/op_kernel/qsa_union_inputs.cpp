@@ -685,54 +685,36 @@ private:
                 continue;
             }
             const int32_t block = visible / static_cast<int32_t>(BLOCK_Y);
-            uint32_t destination = rank + count;
-            for (uint32_t index = 0; index < rank; ++index) {
-                if (union_blocks.GetValue(index) == block) {
-                    destination = index;
-                    break;
-                }
-            }
-            if (destination == rank + count) {
-                for (uint32_t index = 0; index < count; ++index) {
-                    if (tail_blocks.GetValue(index) == block) {
-                        destination = rank + index;
-                        break;
-                    }
-                }
-            }
             const int32_t lane_bit = 1 << lane;
             int32_t contribution = 0;
             for (int32_t token = 0; token < residual; ++token) {
                 contribution |= lane_bit << (token * 8);
             }
-            if (destination < rank) {
+
+            const uint32_t full = LowerBound(union_blocks, rank, block);
+            if (full < rank && union_blocks.GetValue(full) == block) {
                 packed_masks.SetValue(
-                    destination,
-                    packed_masks.GetValue(destination) | contribution);
+                    full, packed_masks.GetValue(full) | contribution);
             } else {
-                const uint32_t tail = destination - rank;
-                if (tail == count) {
-                    tail_blocks.SetValue(count++, block);
+                uint32_t tail = 0;
+                while (tail < count && tail_blocks.GetValue(tail) < block) {
+                    ++tail;
                 }
-                tail_masks.SetValue(
-                    tail, tail_masks.GetValue(tail) | contribution);
+                if (tail < count && tail_blocks.GetValue(tail) == block) {
+                    tail_masks.SetValue(
+                        tail, tail_masks.GetValue(tail) | contribution);
+                    continue;
+                }
+                for (uint32_t index = count; index > tail; --index) {
+                    tail_blocks.SetValue(
+                        index, tail_blocks.GetValue(index - 1));
+                    tail_masks.SetValue(
+                        index, tail_masks.GetValue(index - 1));
+                }
+                tail_blocks.SetValue(tail, block);
+                tail_masks.SetValue(tail, contribution);
+                ++count;
             }
-        }
-        // Sort at most UNION_SIZE tails together with their packed masks.
-        for (uint32_t index = 1; index < count; ++index) {
-            const int32_t block = tail_blocks.GetValue(index);
-            const int32_t mask = tail_masks.GetValue(index);
-            uint32_t destination = index;
-            while (destination > 0 &&
-                   tail_blocks.GetValue(destination - 1) > block) {
-                tail_blocks.SetValue(destination,
-                                     tail_blocks.GetValue(destination - 1));
-                tail_masks.SetValue(destination,
-                                    tail_masks.GetValue(destination - 1));
-                --destination;
-            }
-            tail_blocks.SetValue(destination, block);
-            tail_masks.SetValue(destination, mask);
         }
         for (uint32_t index = 0; index < count; ++index) {
             meta.SetValue(index, tail_blocks.GetValue(index));
@@ -743,6 +725,27 @@ private:
         SetFlag<HardEvent::S_V>(ready);
         WaitFlag<HardEvent::S_V>(ready);
         return count;
+    }
+
+    __aicore__ inline uint32_t LowerBound(
+        LocalTensor<int32_t>& blocks, uint32_t count, int32_t target)
+    {
+        uint32_t first = 0;
+        // output_width is at most 1024, so ten bounded iterations are enough.
+        // A compile-time bounded loop also avoids a data-dependent scalar loop
+        // in the generated AscendC kernel.
+        for (uint32_t step = 0; step < 10; ++step) {
+            if (first >= count) {
+                break;
+            }
+            const uint32_t middle = first + ((count - first) >> 1);
+            if (blocks.GetValue(middle) < target) {
+                first = middle + 1;
+            } else {
+                count = middle;
+            }
+        }
+        return first;
     }
 
     __aicore__ inline void WriteStagedTails(

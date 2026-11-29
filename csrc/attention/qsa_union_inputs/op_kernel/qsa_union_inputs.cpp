@@ -14,6 +14,7 @@ constexpr uint32_t BLOCK_Y = 4;
 constexpr int32_t INVALID_KEY = 1 << 30;
 constexpr uint32_t FILL_ELEMENTS = 512;
 constexpr uint32_t OUTPUT_TILE = 512;
+constexpr uint32_t LOWER_BOUND_STEPS = 13;
 #if __CCE_AICORE__ == 310
 constexpr uint32_t B32_VECTOR_LANES =
     AscendC::VECTOR_REG_WIDTH / sizeof(int32_t);
@@ -731,10 +732,11 @@ private:
         LocalTensor<int32_t>& blocks, uint32_t count, int32_t target)
     {
         uint32_t first = 0;
-        // output_width is at most 1024, so ten bounded iterations are enough.
-        // A compile-time bounded loop also avoids a data-dependent scalar loop
-        // in the generated AscendC kernel.
-        for (uint32_t step = 0; step < 10; ++step) {
+        // The full-block union can contain 8 * 512 = 4096 entries, so thirteen
+        // bounded iterations cover the complete search range. A compile-time
+        // bound also avoids a data-dependent scalar loop in the generated
+        // AscendC kernel.
+        for (uint32_t step = 0; step < LOWER_BOUND_STEPS; ++step) {
             if (first >= count) {
                 break;
             }

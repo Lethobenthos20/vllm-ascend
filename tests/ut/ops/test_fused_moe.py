@@ -3445,3 +3445,12 @@ def test_shared_gate_add_tp_mode_requires_a_single_physical_rank(monkeypatch, tp
     )
     monkeypatch.setattr(AscendMoERunner, "_megamoe_shared_expert_fused", property(lambda _: False))
     assert runner._shared_gate_add_enabled is expected
+
+
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+@pytest.mark.parametrize("mode", list(shared_experts_module.SharedExpertParallelMode))
+def test_runner_and_shared_execution_use_one_local_gate_contract(tp_size, mode):
+    expected = mode is shared_experts_module.SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP or (
+        mode is shared_experts_module.SharedExpertParallelMode.TENSOR_PARALLEL and tp_size == 1
+    )
+    assert shared_experts_module.shared_expert_gate_add_is_local(mode, tp_size) is expected

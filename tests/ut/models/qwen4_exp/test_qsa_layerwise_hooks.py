@@ -130,3 +130,41 @@ def test_generic_fused_compression_survives_outside_row_tile_specialization(monk
     layer.normalize_compressed_keys = lambda *args: pytest.fail("Generic fusion was decomposed")
     layer._update_and_compress(torch.zeros(4, 1, 128, dtype=torch.bfloat16), torch.arange(4), metadata, metadata)
     assert seen == ["compress", "raw-store"]
+
+
+def test_qsa_empty_batch_clears_all_output():
+    impl = object.__new__(qsa.AscendQSAImpl)
+    output = torch.full((4, 1, 2), float("nan"))
+    metadata = SimpleNamespace(num_actual_tokens=0, qsa_request_plan=None)
+    result = impl._dispatch_qsa(None, None, None, metadata, output, None, None, None)
+    torch.testing.assert_close(result, torch.zeros_like(result), rtol=0, atol=0)
+
+
+def test_qsa_unknown_plan_retains_zero_for_unwritten_rows(monkeypatch):
+    def dispatch(*args):
+        output = args[8]
+        output[0].fill_(7)
+        return output
+
+    monkeypatch.setattr(qsa, "dispatch_qsa_attention", dispatch)
+    impl = object.__new__(qsa.AscendQSAImpl)
+    output = torch.full((4, 1, 2), float("nan"))
+    layer = SimpleNamespace(
+        topk_indices_buffer=torch.zeros(4, 8, dtype=torch.int32),
+        indexer=SimpleNamespace(token_topk=4, compress_ratio=1),
+    )
+    metadata = SimpleNamespace(
+        num_actual_tokens=2, qsa_request_plan=SimpleNamespace(), block_table=torch.zeros(1, 1, dtype=torch.int32)
+    )
+    result = impl._dispatch_qsa(
+        layer,
+        torch.zeros_like(output),
+        (torch.zeros(1), torch.zeros(1)),
+        metadata,
+        output,
+        torch.zeros(4, dtype=torch.int32),
+        torch.arange(4),
+        torch.tensor([2], dtype=torch.int32),
+    )
+    torch.testing.assert_close(result[0], torch.full_like(result[0], 7), rtol=0, atol=0)
+    torch.testing.assert_close(result[1:], torch.zeros_like(result[1:]), rtol=0, atol=0)

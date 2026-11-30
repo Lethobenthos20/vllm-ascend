@@ -870,15 +870,23 @@ class AscendQSAImpl(AttentionImplBase[Any]):
     ) -> torch.Tensor:
         """Run the GBSA attention path selected for this step."""
         num_tokens = attn_metadata.num_actual_tokens
+        request_plan = getattr(attn_metadata, "qsa_request_plan", None)
+        # Native GBSA writes all dispatched live rows, including empty sparse
+        # selections. Only graph padding or holes in an unverified plan need
+        # initialization; do not clear live attention output redundantly.
         if num_tokens == 0:
+            output.zero_()
             return output
+        if request_plan is not None and getattr(request_plan, "covered_rows", -1) != num_tokens:
+            output.zero_()
+        elif output.shape[0] > num_tokens:
+            output[num_tokens:].zero_()
         selected_indices = layer.topk_indices_buffer[:num_tokens]
         packed_width = layer.indexer.token_topk // layer.indexer.compress_ratio + layer.indexer.compress_ratio - 1
         compact_indices = selected_indices[:, :packed_width]
         key_cache, value_cache = kv_cache
         key_cache = canonicalize_singleton_dim_strides(key_cache)
         value_cache = canonicalize_singleton_dim_strides(value_cache)
-        request_plan = getattr(attn_metadata, "qsa_request_plan", None)
         if request_plan is None:
             logger.info_once("QSA attention is using the CANN GBSA backend.")
             result = qsa_gbsa_attention(

@@ -3,8 +3,10 @@
 import pytest
 import torch
 
+from vllm_ascend.ops.triton.linearnorm.qsa_rmsnorm_mrope import triton_qsa_rmsnorm_mrope
 from vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_mrope import (
     triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out,
+    triton_split_qkv_rmsnorm_mrope_with_gate_out,
 )
 
 
@@ -47,6 +49,38 @@ def test_separate_projection_matches_packed_and_preserves_pcp_payload(tokens, q_
     )
     torch.npu.synchronize()
     for want, got in zip((*reference, gate_reference), (*actual, gate_actual)):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+    # Also compare with the previously deployed, two-kernel preparation path.
+    gate_old = torch.empty_like(gate_actual)
+    old_q, old_k, old_v = triton_split_qkv_rmsnorm_mrope_with_gate_out(
+        qkv,
+        kwargs["q_weight"],
+        kwargs["k_weight"],
+        kwargs["cos_sin"],
+        gate_old,
+        q_heads,
+        kv_heads,
+        256,
+        1e-6,
+        [11, 11, 10],
+        True,
+        rope_dim=64,
+        positions=positions,
+        weight_offset=1.0,
+    )
+    old_index_q = triton_qsa_rmsnorm_mrope(
+        indexer[:, :512].view(tokens, 4, 128),
+        kwargs["index_q_weight"],
+        kwargs["cos_sin"],
+        1e-6,
+        [11, 11, 10] if three_axes else [],
+        64,
+        positions=positions,
+    )
+    for want, got in zip(
+        (old_q, old_k, old_v, old_index_q, gate_old),
+        (actual[0], actual[1][:, 0], actual[1][:, 1], actual[2], gate_actual),
+    ):
         torch.testing.assert_close(got, want, rtol=0, atol=0)
     assert actual[-1].shape == (tokens, 67)
     # Simulate the rank-major payload plus the PCP restore permutation.

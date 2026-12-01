@@ -233,7 +233,9 @@ def test_widened_projection_keeps_int8_contract_for_mxfp8_reuse(projection):
 
 
 @pytest.mark.parametrize("mtp", [False, True])
-def test_mxfp_owner_routes_dual_outputs_without_repeating_index_projection(model_methods, mtp):
+@pytest.mark.parametrize("capturing", [False, True])
+def test_mxfp_owner_routes_dual_outputs_without_repeating_index_projection(model_methods, monkeypatch, mtp, capturing):
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: capturing, raising=False)
     hidden = torch.randn(17, 8, dtype=torch.bfloat16)
     positions = torch.arange(17).repeat(3, 1)
     prepared = PreparedLinearInput(hidden.to(torch.int8), torch.ones(17), hidden.dtype)
@@ -269,7 +271,7 @@ def test_mxfp_owner_routes_dual_outputs_without_repeating_index_projection(model
     output = torch.empty((17, 1, 2), dtype=hidden.dtype)
     model_methods["_qsa_shared_dynamic_quant_with_output"](hidden, positions, output, output, "test")
     assert calls[0] == "main"
-    if mtp:
+    if mtp and capturing:
         assert len(calls) == 2
         assert calls[-1]["qkv"] is main_output
         assert calls[-1]["prepared_input"] is prepared

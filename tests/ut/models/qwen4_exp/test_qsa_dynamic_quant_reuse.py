@@ -232,6 +232,51 @@ def test_widened_projection_keeps_int8_contract_for_mxfp8_reuse(projection):
     assert projection.can_fuse_qsa_separate_projection_prepare(main, side)
 
 
+@pytest.mark.parametrize("tp", [1, 2, 4])
+def test_mxfp_packed_projection_accepts_raw_weight_and_group_scale_rows(projection, tp):
+    main, side = AscendQKVParallelLinear(), AscendReplicatedLinear()
+    # Q/Gate are sharded; K/V are replicated once TP exceeds two KV heads.
+    local_main_width = 12288 // tp + 2 * max(512 // tp, 256)
+    for layer, width in [(main, local_main_width), (side, 640)]:
+        layer.quant_method.quant_method = AscendW8A8MXFP8DynamicLinearMethod()
+        layer.weight = torch.empty((width, 2560), dtype=torch.float8_e4m3fn, device="meta")
+        layer.weight_scale = torch.empty((width, 80), dtype=torch.uint8, device="meta")
+    assert projection.can_fuse_qsa_mxfp8_qkv_indexer_projection(main, side)
+    # Extending MXFP eligibility must not widen the established INT8 predicate.
+    assert not projection.can_fuse_qsa_qkv_indexer_projection(main, side)
+
+
+@pytest.mark.parametrize(
+    "incompatible",
+    ["weight_dtype", "scale_dtype", "scale_shape", "transformed_scale", "output_tail", "input_tail", "group", "alg"],
+)
+def test_mxfp_packed_projection_keeps_unvalidated_layouts_on_dual_path(projection, incompatible):
+    main, side = AscendQKVParallelLinear(), AscendReplicatedLinear()
+    for layer, width in [(main, 13312), (side, 640)]:
+        layer.quant_method.quant_method = AscendW8A8MXFP8DynamicLinearMethod()
+        layer.weight = torch.empty((width, 2560), dtype=torch.float8_e4m3fn, device="meta")
+        layer.weight_scale = torch.empty((width, 80), dtype=torch.uint8, device="meta")
+    if incompatible == "weight_dtype":
+        side.weight = side.weight.to(torch.int8)
+    elif incompatible == "scale_dtype":
+        side.weight_scale = side.weight_scale.to(torch.float32)
+    elif incompatible == "scale_shape":
+        side.weight_scale = torch.empty((640, 40), dtype=torch.uint8, device="meta")
+    elif incompatible == "transformed_scale":
+        side.weight_scale = torch.empty((40, 640, 2), dtype=torch.uint8, device="meta")
+    elif incompatible == "output_tail":
+        side.weight = torch.empty((639, 2560), dtype=torch.float8_e4m3fn, device="meta")
+        side.weight_scale = torch.empty((639, 80), dtype=torch.uint8, device="meta")
+    elif incompatible == "input_tail":
+        side.weight = torch.empty((640, 2559), dtype=torch.float8_e4m3fn, device="meta")
+    elif incompatible == "group":
+        for layer in (main, side):
+            layer.quant_method.quant_method.group_size = 64
+    else:
+        side.quant_method.quant_method.dynamic_mx_quant_scale_alg = 1
+    assert not projection.can_fuse_qsa_mxfp8_qkv_indexer_projection(main, side)
+
+
 @pytest.mark.parametrize("mtp", [False, True])
 @pytest.mark.parametrize("capturing", [False, True])
 def test_mxfp_owner_routes_dual_outputs_without_repeating_index_projection(model_methods, monkeypatch, mtp, capturing):

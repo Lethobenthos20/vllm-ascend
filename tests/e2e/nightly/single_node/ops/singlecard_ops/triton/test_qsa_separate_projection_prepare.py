@@ -42,7 +42,7 @@ def test_separate_projection_matches_packed_and_preserves_pcp_payload(tokens, q_
     gate_reference = torch.empty((tokens, q_heads * 256), dtype=torch.bfloat16, device=device)
     gate_actual = torch.empty_like(gate_reference)
     reference = triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(packed, gate_output=gate_reference, **kwargs)
-    actual = triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(
+    actual = torch.ops.vllm.triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(
         qkv, gate_output=gate_actual, index_projection=indexer, **kwargs
     )
     torch.npu.synchronize()
@@ -82,7 +82,7 @@ def test_separate_projection_graph_replays_changed_input_values():
     )
 
     def call():
-        return triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(
+        return torch.ops.vllm.triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(
             qkv, index_projection=indexer, gate_output=gate, **kwargs
         )
 

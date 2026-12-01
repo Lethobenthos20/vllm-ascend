@@ -230,3 +230,51 @@ def test_widened_projection_keeps_int8_contract_for_mxfp8_reuse(projection):
     assert projection.can_reuse_qsa_dynamic_quant(main, side)
     assert not projection.can_fuse_qsa_qkv_indexer_projection(main, side)
     assert projection.can_fuse_qsa_separate_projection_prepare(main, side)
+
+
+@pytest.mark.parametrize("mtp", [False, True])
+def test_mxfp_owner_routes_dual_outputs_without_repeating_index_projection(model_methods, mtp):
+    hidden = torch.randn(17, 8, dtype=torch.bfloat16)
+    positions = torch.arange(17).repeat(3, 1)
+    prepared = PreparedLinearInput(hidden.to(torch.int8), torch.ones(17), hidden.dtype)
+    main_output = torch.empty((17, 6), dtype=hidden.dtype)
+    side_output = torch.empty((17, 8), dtype=hidden.dtype)
+    calls = []
+
+    def main(packet):
+        assert packet is prepared
+        calls.append("main")
+        return main_output, None
+
+    def side(packet):
+        assert packet is prepared
+        calls.append("indexer")
+        return side_output, None
+
+    def run(*args, **kwargs):
+        calls.append(kwargs)
+
+    layer = SimpleNamespace(
+        fuse_indexer_projection=False,
+        use_fused_qsa_prepare=True,
+        layer_name="mtp.attn" if mtp else "layers.3.attn",
+        qkv_proj=main,
+        indexer=SimpleNamespace(index_qk_proj=side),
+        _main_fused_norm_rope_eligible=lambda *args: True,
+        _run_qsa=run,
+    )
+    model_methods["get_forward_context"] = lambda: SimpleNamespace(no_compile_layers={"test": layer})
+    model_methods["prepare_qsa_dynamic_quant"] = lambda *args: prepared
+    model_methods["can_fuse_qsa_separate_projection_prepare"] = lambda *args: True
+    output = torch.empty((17, 1, 2), dtype=hidden.dtype)
+    model_methods["_qsa_shared_dynamic_quant_with_output"](hidden, positions, output, output, "test")
+    assert calls[0] == "main"
+    if mtp:
+        assert len(calls) == 2
+        assert calls[-1]["qkv"] is main_output
+        assert calls[-1]["prepared_input"] is prepared
+    else:
+        assert calls[1] == "indexer"
+        assert calls[-1]["fused_projection"] is main_output
+        assert calls[-1]["index_projection"] is side_output
+        assert "prepared_input" not in calls[-1]

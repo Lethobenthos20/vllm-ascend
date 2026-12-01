@@ -78,6 +78,7 @@ from .capabilities import use_qsa_hotpath
 from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
 from .lightning_indexer import QSAIndexerMetadataProtocol, qsa_select_paged_tokens_lightning_v2
 from .qsa_projection_quant import (
+    can_fuse_qsa_mxfp8_qkv_indexer_projection,
     can_fuse_qsa_qkv_indexer_projection,
     can_fuse_qsa_separate_projection_prepare,
     can_reuse_qsa_dynamic_quant,
@@ -134,7 +135,12 @@ def _allow_qsa_source_row_map(skip_topk: bool) -> bool:
 
 
 class AscendQwen4ExpQSAQKVIndexerLinear(AscendMergedColumnParallelLinear):
-    """Pack TP-sharded main QKV and replicated Indexer QK in one QBMM."""
+    """Load main QKV and replicated Indexer QK into one column projection.
+
+    For MXFP8, weight and per-group scale rows use the same shard mapping.
+    The quantization scheme transforms the complete logical tensors to NZ
+    only after all four checkpoint shards have been loaded.
+    """
 
     def __init__(self, qkv_proj: nn.Module, index_size: int) -> None:
         self.num_kv_head_replicas = qkv_proj.num_kv_head_replicas
@@ -1282,7 +1288,10 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if (
             use_qsa_hotpath()
             and vllm_config.lora_config is None
-            and can_fuse_qsa_qkv_indexer_projection(self.qkv_proj, self.indexer.index_qk_proj)
+            and (
+                can_fuse_qsa_qkv_indexer_projection(self.qkv_proj, self.indexer.index_qk_proj)
+                or can_fuse_qsa_mxfp8_qkv_indexer_projection(self.qkv_proj, self.indexer.index_qk_proj)
+            )
         ):
             self.index_qk_size = self.indexer.index_qk_proj.output_size
             self.main_qkv_size = 2 * self.q_size + 2 * self.kv_size

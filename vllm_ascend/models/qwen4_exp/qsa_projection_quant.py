@@ -57,6 +57,41 @@ def can_fuse_qsa_qkv_indexer_projection(main, side) -> bool:
     )
 
 
+def can_fuse_qsa_mxfp8_qkv_indexer_projection(main, side) -> bool:
+    """Check the load-time MXFP8 layout before replacing both projections.
+
+    The merged column loader packs logical output rows for both weights and
+    group scales, before the MXFP8 scheme performs its one-time NZ conversion.
+    Already transformed tensors and unaligned partitions keep the dual path.
+    """
+    if not can_fuse_qsa_separate_projection_prepare(main, side):
+        return False
+    group_size = main.quant_method.quant_method.group_size
+    # The validated QMM layout uses 32-column NZ tiles and 32-element MX groups.
+    output_alignment = 32
+    if group_size != 32:
+        return False
+    weights = tuple(getattr(layer, "weight", None) for layer in (main, side))
+    scales = tuple(getattr(layer, "weight_scale", None) for layer in (main, side))
+    if any(not isinstance(weight, torch.Tensor) or weight.ndim != 2 for weight in weights):
+        return False
+    if any(weight.dtype != torch.float8_e4m3fn for weight in weights):
+        return False
+    input_size = weights[0].shape[1]
+    if input_size == 0 or input_size % group_size or weights[1].shape[1] != input_size:
+        return False
+    for weight, scale in zip(weights, scales):
+        if weight.shape[0] == 0 or weight.shape[0] % output_alignment:
+            return False
+        if (
+            not isinstance(scale, torch.Tensor)
+            or scale.dtype != torch.uint8
+            or scale.shape != (weight.shape[0], input_size // group_size)
+        ):
+            return False
+    return True
+
+
 def can_share_qsa_quant_input(hidden_states: torch.Tensor) -> bool:
     return (
         hidden_states.ndim == 2

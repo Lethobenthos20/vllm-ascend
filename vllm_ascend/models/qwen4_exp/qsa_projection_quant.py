@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Call-local sharing of per-token INT8 activation quantization in QSA."""
+"""Call-local sharing of compatible INT8 or MXFP8 QSA activation quantization."""
 
 import torch
 
@@ -8,6 +8,7 @@ from vllm_ascend.ops.linear import AscendQKVParallelLinear, AscendReplicatedLine
 from vllm_ascend.ops.linear_op import CustomReplicatedOp
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
+from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 
 
@@ -26,14 +27,34 @@ def can_reuse_qsa_dynamic_quant(main, side) -> bool:
         or side.bias is not None
     ):
         return False
-    for layer in (main, side):
-        adapter = layer.quant_method
-        if type(adapter) is not AscendLinearMethod:
-            return False
-        scheme = adapter.quant_method
-        if type(scheme) is not AscendW8A8DynamicLinearMethod or scheme.act_quant_type != torch.int8:
-            return False
-    return True
+    adapters = (main.quant_method, side.quant_method)
+    if any(type(adapter) is not AscendLinearMethod for adapter in adapters):
+        return False
+    schemes = tuple(adapter.quant_method for adapter in adapters)
+    if all(type(scheme) is AscendW8A8DynamicLinearMethod for scheme in schemes):
+        return all(scheme.act_quant_type == torch.int8 for scheme in schemes)
+    if not all(type(scheme) is AscendW8A8MXFP8DynamicLinearMethod for scheme in schemes):
+        return False
+    # A padded input or a different microscale algorithm would quantize a
+    # different activation. Never reuse those packets across projections.
+    if any(tuple(vars(layer).get("mxfp8_tp_padding", (0, 0))) != (0, 0) for layer in (main, side)):
+        return False
+    return (
+        schemes[0].group_size == schemes[1].group_size
+        and schemes[0].dynamic_mx_quant_scale_alg == schemes[1].dynamic_mx_quant_scale_alg
+    )
+
+
+def can_fuse_qsa_qkv_indexer_projection(main, side) -> bool:
+    """Keep PR17's widened weight layout limited to its validated INT8 ABI.
+
+    MXFP8 may reuse an activation packet but retains separate projections;
+    sharing activation quantization does not prove stacked weight compatibility.
+    """
+    return (
+        can_reuse_qsa_dynamic_quant(main, side)
+        and type(main.quant_method.quant_method) is AscendW8A8DynamicLinearMethod
+    )
 
 
 def can_share_qsa_quant_input(hidden_states: torch.Tensor) -> bool:

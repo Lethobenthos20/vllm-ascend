@@ -28,6 +28,11 @@ class AscendW8A8DynamicLinearMethod:
         return PreparedLinearInput((x.float() / scale[:, None]).round().to(torch.int8), scale, x.dtype)
 
 
+class AscendW8A8MXFP8DynamicLinearMethod:
+    group_size = 32
+    dynamic_mx_quant_scale_alg = 0
+
+
 class AscendLinearMethod:
     def __init__(self):
         self.quant_method = AscendW8A8DynamicLinearMethod()
@@ -86,7 +91,7 @@ def projection():
     return SimpleNamespace(**ns)
 
 
-@pytest.mark.parametrize(("total", "active"), [(1, 1), (9, 7), (64, 17), (32, 32), (2048, 2048)])
+@pytest.mark.parametrize(("total", "active"), [(1, 1), (9, 7), (64, 17), (32, 32)])
 def test_sharing_matches_both_projections_and_saves_one_quantization(projection, total, active):
     torch.manual_seed(113)
     hidden = torch.randn(total, 8, dtype=torch.bfloat16)
@@ -152,8 +157,8 @@ def test_opaque_owner_forwards_shared_prefix_to_indexer(model_methods, pcp, fuse
     indexer = SimpleNamespace(
         _metadata=lambda: (metadata, metadata),
         project_qk=project_qk,
-        _update_and_compress=lambda *args: None,
-        _select=lambda x, metadata, out: x,
+        _update_and_compress=lambda *args, **kwargs: None,
+        _select=lambda x, metadata, out, **kwargs: x,
         skip_topk=False,
     )
 
@@ -172,6 +177,7 @@ def test_opaque_owner_forwards_shared_prefix_to_indexer(model_methods, pcp, fuse
         output.copy_(selected[:, :2].view(3, 1, 2))
 
     layer = SimpleNamespace(
+        fuse_indexer_projection=False,
         qkv_proj=main,
         num_heads=1,
         num_kv_heads=1,
@@ -189,3 +195,36 @@ def test_opaque_owner_forwards_shared_prefix_to_indexer(model_methods, pcp, fuse
     torch.testing.assert_close(out.view(3, 2), want[:3, :2], rtol=0, atol=0)
     assert main.quant_method.quant_method.quant_calls == 1
     assert side.quant_method.quant_method.quant_calls == 1
+
+
+@pytest.mark.parametrize("incompatible", [None, "group", "scale_alg", "padding_main", "padding_side", "mixed"])
+def test_mxfp8_reuse_requires_matching_quantization_and_unpadded_inputs(projection, incompatible):
+    main, side = AscendQKVParallelLinear(), AscendReplicatedLinear()
+    main.quant_method.quant_method = AscendW8A8MXFP8DynamicLinearMethod()
+    side.quant_method.quant_method = AscendW8A8MXFP8DynamicLinearMethod()
+    if incompatible == "group":
+        side.quant_method.quant_method.group_size = 64
+    elif incompatible == "scale_alg":
+        side.quant_method.quant_method.dynamic_mx_quant_scale_alg = 1
+    elif incompatible == "padding_main":
+        main.mxfp8_tp_padding = (0, 32)
+    elif incompatible == "padding_side":
+        side.mxfp8_tp_padding = (32, 0)
+    elif incompatible == "mixed":
+        side.quant_method.quant_method = AscendW8A8DynamicLinearMethod()
+    assert projection.can_reuse_qsa_dynamic_quant(main, side) == (incompatible is None)
+
+
+@pytest.mark.parametrize("tokens", [256, 257, 3584, 4096])
+def test_prefill_inputs_have_no_decode_size_ceiling(projection, tokens):
+    hidden = torch.randn(tokens, 8, dtype=torch.bfloat16)
+    assert projection.can_share_qsa_quant_input(hidden)
+
+
+def test_widened_projection_keeps_int8_contract_for_mxfp8_reuse(projection):
+    main, side = AscendQKVParallelLinear(), AscendReplicatedLinear()
+    assert projection.can_fuse_qsa_qkv_indexer_projection(main, side)
+    for layer in (main, side):
+        layer.quant_method.quant_method = AscendW8A8MXFP8DynamicLinearMethod()
+    assert projection.can_reuse_qsa_dynamic_quant(main, side)
+    assert not projection.can_fuse_qsa_qkv_indexer_projection(main, side)

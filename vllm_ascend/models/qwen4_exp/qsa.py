@@ -1439,9 +1439,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             return False
         # Flatten local KV heads only when their inner storage is dense. Outer
         # row strides remain supported by the pack/store kernel; no copy needed.
-        if key.ndim == 3 and any(
-            t.stride(2) != 1 or t.stride(1) != t.shape[2] for t in (key, value)
-        ):
+        if key.ndim == 3 and any(t.stride(2) != 1 or t.stride(1) != t.shape[2] for t in (key, value)):
             return False
         row_width = key.shape[-1] if key.ndim == 2 else key.shape[1] * key.shape[2]
         if min(key.shape[0], value.shape[0], slot_mapping.numel()) < num_tokens:

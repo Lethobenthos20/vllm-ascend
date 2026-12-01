@@ -66,6 +66,14 @@ def can_share_qsa_quant_input(hidden_states: torch.Tensor) -> bool:
     )
 
 
+def can_fuse_qsa_separate_projection_prepare(main, side) -> bool:
+    """Keep the validated INT8 packed path; fuse MXFP post-projection work."""
+    return (
+        can_reuse_qsa_dynamic_quant(main, side)
+        and type(main.quant_method.quant_method) is AscendW8A8MXFP8DynamicLinearMethod
+    )
+
+
 def prepare_qsa_dynamic_quant(main: AscendQKVParallelLinear, hidden_states: torch.Tensor) -> PreparedLinearInput:
     scheme = main.quant_method.quant_method
     prepared = scheme.prepare_input_for_overlap(main, hidden_states)

@@ -280,3 +280,31 @@ def test_mxfp_owner_routes_dual_outputs_without_repeating_index_projection(model
         assert calls[-1]["fused_projection"] is main_output
         assert calls[-1]["index_projection"] is side_output
         assert "prepared_input" not in calls[-1]
+
+
+def test_int8_packed_owner_never_enters_mxfp_separate_prepare(model_methods):
+    hidden = torch.empty((17, 8), dtype=torch.bfloat16)
+    packed = torch.empty((17, 7296), dtype=hidden.dtype)
+    gate = torch.empty((17, 3072), dtype=hidden.dtype)
+    calls = []
+
+    def main(x):
+        assert x is hidden
+        return packed, None
+
+    def reject_mxfp(*args):
+        pytest.fail("The existing INT8 packed owner must not consult the MXFP-only branch")
+
+    def run(*args, **kwargs):
+        calls.append(kwargs)
+
+    layer = SimpleNamespace(fuse_indexer_projection=True, qkv_proj=main, _run_qsa=run)
+    model_methods["get_forward_context"] = lambda: SimpleNamespace(no_compile_layers={"test": layer})
+    model_methods["can_fuse_qsa_separate_projection_prepare"] = reject_mxfp
+    model_methods["prepare_qsa_dynamic_quant"] = reject_mxfp
+    model_methods["_qsa_shared_dynamic_quant_with_output"](
+        hidden, torch.arange(17), torch.empty_like(gate), gate, "test"
+    )
+    assert len(calls) == 1
+    assert calls[0]["fused_projection"] is packed
+    assert "index_projection" not in calls[0]

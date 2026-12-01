@@ -202,3 +202,37 @@ def test_main_store_rejects_non_dense_head_storage(monkeypatch):
     assert not qsa.AscendQwen4ExpQSAAttention._can_fuse_main_kv_store(
         key, key, cache, cache, torch.arange(5, dtype=torch.int32), 5, None, False
     )
+
+
+@pytest.mark.parametrize("position_dims", [1, 2])
+def test_canonical_text_positions_keep_compressed_cache_fused(monkeypatch, position_dims):
+    layer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
+    torch.nn.Module.__init__(layer)
+    layer.compress_ratio = 4
+    layer._fused_norm_rope_eligible = lambda *args: True
+    raw = torch.zeros(2, 8, 1, 128, dtype=torch.bfloat16)
+    rope = torch.zeros(2, 8, 1, 3, dtype=torch.int64)
+    layer.raw_key_cache = SimpleNamespace(key_cache=raw, rope_position_cache=rope)
+    compressed = torch.zeros(2, 8, 1, 128, dtype=torch.bfloat16)
+    layer.compressed_key_cache = SimpleNamespace(kv_cache=compressed)
+    layer.k_layernorm = SimpleNamespace(weight=torch.zeros(128, dtype=torch.bfloat16), variance_epsilon=1e-6)
+    layer.rotary_emb = SimpleNamespace(_match_cos_sin_cache_dtype=lambda _: torch.zeros(32, 64))
+    metadata = SimpleNamespace(
+        num_actual_tokens=4, logical_positions=torch.arange(4),
+        block_table=torch.zeros(1, 1, dtype=torch.int32), token_to_req=torch.zeros(4, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4]), slot_mapping=torch.tensor([-1, -1, -1, 0]),
+    )
+    calls = []
+    def fused(*args, **kwargs):
+        assert args[12] is compressed
+        calls.append("compress")
+        return True
+    monkeypatch.setattr(qsa, "try_qsa_compress_groups_norm_rope_store", fused)
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: False)
+    monkeypatch.setattr(qsa, "_store_qsa_cache_rows", lambda *args: calls.append("store"))
+    layer.normalize_compressed_keys = lambda *args: pytest.fail("Supported text compression decomposed")
+    positions = torch.arange(4)
+    if position_dims == 2:
+        positions = positions.repeat(3, 1)
+    layer._update_and_compress(torch.zeros(4, 1, 128, dtype=torch.bfloat16), positions, metadata, metadata)
+    assert calls == ["compress", "store", "store"]

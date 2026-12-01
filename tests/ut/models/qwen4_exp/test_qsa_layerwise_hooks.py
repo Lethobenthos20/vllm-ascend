@@ -130,9 +130,11 @@ def test_unsupported_compression_ratio_preserves_normalize_and_store_order(monke
 
     monkeypatch.setattr(qsa, "_compress_qsa_groups", compress)
     monkeypatch.setattr(
-        qsa, "_store_qsa_cache_rows",
+        qsa,
+        "_store_qsa_cache_rows",
         lambda cache, *args: seen.append("compressed-store" if cache is compressed_cache else "raw-store"),
     )
+
     def normalize(pooled, positions):
         seen.append("normalize")
         return pooled
@@ -218,15 +220,20 @@ def test_canonical_text_positions_keep_compressed_cache_fused(monkeypatch, posit
     layer.k_layernorm = SimpleNamespace(weight=torch.zeros(128, dtype=torch.bfloat16), variance_epsilon=1e-6)
     layer.rotary_emb = SimpleNamespace(_match_cos_sin_cache_dtype=lambda _: torch.zeros(32, 64))
     metadata = SimpleNamespace(
-        num_actual_tokens=4, logical_positions=torch.arange(4),
-        block_table=torch.zeros(1, 1, dtype=torch.int32), token_to_req=torch.zeros(4, dtype=torch.int32),
-        query_start_loc=torch.tensor([0, 4]), slot_mapping=torch.tensor([-1, -1, -1, 0]),
+        num_actual_tokens=4,
+        logical_positions=torch.arange(4),
+        block_table=torch.zeros(1, 1, dtype=torch.int32),
+        token_to_req=torch.zeros(4, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4]),
+        slot_mapping=torch.tensor([-1, -1, -1, 0]),
     )
     calls = []
+
     def fused(*args, **kwargs):
         assert args[12] is compressed
         calls.append("compress")
         return True
+
     monkeypatch.setattr(qsa, "try_qsa_compress_groups_norm_rope_store", fused)
     monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: False)
     monkeypatch.setattr(qsa, "_store_qsa_cache_rows", lambda *args: calls.append("store"))

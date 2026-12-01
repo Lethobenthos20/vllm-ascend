@@ -51,9 +51,10 @@ def can_fuse_qsa_qkv_indexer_projection(main, side) -> bool:
     MXFP8 may reuse an activation packet but retains separate projections;
     sharing activation quantization does not prove stacked weight compatibility.
     """
-    return can_reuse_qsa_dynamic_quant(main, side) and type(
-        main.quant_method.quant_method
-    ) is AscendW8A8DynamicLinearMethod
+    return (
+        can_reuse_qsa_dynamic_quant(main, side)
+        and type(main.quant_method.quant_method) is AscendW8A8DynamicLinearMethod
+    )
 
 
 def can_share_qsa_quant_input(hidden_states: torch.Tensor) -> bool:

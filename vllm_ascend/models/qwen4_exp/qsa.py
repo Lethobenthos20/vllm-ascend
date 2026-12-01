@@ -78,6 +78,7 @@ from .capabilities import use_qsa_hotpath
 from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
 from .lightning_indexer import QSAIndexerMetadataProtocol, qsa_select_paged_tokens_lightning_v2
 from .qsa_projection_quant import (
+    can_fuse_qsa_qkv_indexer_projection,
     can_reuse_qsa_dynamic_quant,
     can_share_qsa_quant_input,
     prepare_qsa_dynamic_quant,
@@ -1253,7 +1254,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if (
             use_qsa_hotpath()
             and vllm_config.lora_config is None
-            and can_reuse_qsa_dynamic_quant(self.qkv_proj, self.indexer.index_qk_proj)
+            and can_fuse_qsa_qkv_indexer_projection(self.qkv_proj, self.indexer.index_qk_proj)
         ):
             self.index_qk_size = self.indexer.index_qk_proj.output_size
             self.main_qkv_size = 2 * self.q_size + 2 * self.kv_size
@@ -1426,13 +1427,20 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         """Check the LIv2 pack-and-store contract without reading device data."""
         if not use_qsa_hotpath() or skip_topk:
             return False
-        if key.ndim not in (2, 3) or value.shape != key.shape or (key.ndim == 3 and key.shape[1] != 1):
+        if key.ndim not in (2, 3) or value.shape != key.shape:
             return False
+        # Flatten local KV heads only when their inner storage is dense. Outer
+        # row strides remain supported by the pack/store kernel; no copy needed.
+        if key.ndim == 3 and any(
+            t.stride(2) != 1 or t.stride(1) != t.shape[2] for t in (key, value)
+        ):
+            return False
+        row_width = key.shape[-1] if key.ndim == 2 else key.shape[1] * key.shape[2]
         if min(key.shape[0], value.shape[0], slot_mapping.numel()) < num_tokens:
             return False
         if key_cache.ndim != 4 or value_cache.shape != key_cache.shape:
             return False
-        if not all(key_cache.shape) or key_cache.shape[2] != 1 or key_cache.shape[3] != key.shape[-1]:
+        if not all(key_cache.shape) or key_cache.shape[2] != 1 or key_cache.shape[3] != row_width:
             return False
         if not (key.dtype == value.dtype == key_cache.dtype == value_cache.dtype):
             return False
@@ -1526,6 +1534,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             pcp_context,
             self.indexer.skip_topk,
         )
+        if can_fuse_main_store and write_key.ndim == 3:
+            write_key = write_key.flatten(1)
+            write_value = write_value.flatten(1)
         fused_key_cache = canonicalize_singleton_dim_strides(main_key_cache) if can_fuse_main_store else None
         fused_value_cache = canonicalize_singleton_dim_strides(main_value_cache) if can_fuse_main_store else None
 

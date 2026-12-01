@@ -178,3 +178,27 @@ def test_qsa_unknown_plan_retains_zero_for_unwritten_rows(monkeypatch):
     )
     torch.testing.assert_close(result[0], torch.full_like(result[0], 7), rtol=0, atol=0)
     torch.testing.assert_close(result[1:], torch.zeros_like(result[1:]), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("heads", [1, 2, 4])
+def test_main_store_flattens_dense_local_heads_without_copy(monkeypatch, heads):
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
+    payload = torch.zeros(5, 2, heads, 8, dtype=torch.bfloat16)
+    key, value = payload[:, 0], payload[:, 1]
+    cache = torch.zeros(2, 8, 1, heads * 8, dtype=torch.bfloat16)
+    slots = torch.arange(5, dtype=torch.int32)
+    eligible = qsa.AscendQwen4ExpQSAAttention._can_fuse_main_kv_store
+    assert eligible(key, value, cache, cache, slots, 5, None, False)
+    assert key.flatten(1).untyped_storage().data_ptr() == key.untyped_storage().data_ptr()
+    assert not eligible(key, value, cache, cache, slots, 5, None, True)
+    if heads > 1:
+        assert not eligible(key, value, cache[..., :8], cache[..., :8], slots, 5, None, False)
+
+
+def test_main_store_rejects_non_dense_head_storage(monkeypatch):
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
+    key = torch.zeros(5, 2, 16, dtype=torch.bfloat16)[..., ::2]
+    cache = torch.zeros(2, 8, 1, 16, dtype=torch.bfloat16)
+    assert not qsa.AscendQwen4ExpQSAAttention._can_fuse_main_kv_store(
+        key, key, cache, cache, torch.arange(5, dtype=torch.int32), 5, None, False
+    )

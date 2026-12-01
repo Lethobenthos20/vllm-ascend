@@ -1310,6 +1310,11 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(
                 flat_output,
                 gate.view(rows, -1),
+                # Shape is available during Dynamo tracing. Reading runtime
+                # attention metadata here folds its profiling value (zero)
+                # into the compiled graph and clears every decoded QSA row.
+                # _dispatch_qsa already initializes graph-padding output, and
+                # the projection writes the gate for every physical row.
                 rows,
             )
             gated = flat_output

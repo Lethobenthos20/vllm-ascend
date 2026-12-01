@@ -650,7 +650,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             self.compress_ratio == 4
             and (packed_rows is not None or self._fused_norm_rope_eligible(raw_rows, positions))
             # Packed PCP rows already carry canonical MRoPE positions.
-            and (packed_rows is not None or rope_position_cache is None or positions.ndim == 2)
+            and (packed_rows is not None or rope_position_cache is None or positions.ndim in (1, 2))
         ):
             norm = self.k_layernorm
             rotary_cache = self.rotary_emb._match_cos_sin_cache_dtype(raw_rows)  # noqa: SLF001

@@ -229,6 +229,17 @@ def _gather_pcp_cache_rows_for_store(
     return gathered, source_row_map
 
 
+def _qsa_cache_store_view(cache: torch.Tensor) -> torch.Tensor:
+    """Expose dense per-token KV heads without copying descriptor pages.
+
+    Leave incompatible layouts unchanged so the joint-store eligibility check
+    selects the existing fallback rather than materializing a contiguous cache.
+    """
+    if cache.ndim == 4 and cache.shape[2] > 1 and cache.stride(2) == cache.shape[3] * cache.stride(3):
+        return cache.view(cache.shape[0], cache.shape[1], 1, -1)
+    return cache
+
+
 def _store_qsa_cache_rows(
     cache: torch.Tensor,
     slot_mapping: torch.Tensor,
@@ -1521,7 +1532,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if query is None or key is None or value is None:
             raise RuntimeError("QSA preparation did not produce Q/K/V tensors")
         pcp_context = getattr(side_metadata, "pcp_context", None)
-        main_key_cache, main_value_cache = self.kv_cache
+        main_key_cache, main_value_cache = (_qsa_cache_store_view(cache) for cache in self.kv_cache)
         write_key, write_value = key, value
         source_row_map = None
         if pcp_context is not None:

@@ -22,9 +22,9 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast
 
 import torch
 from torch import nn
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_pcp_group
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 
@@ -115,6 +115,22 @@ UpstreamQSABackend = upstream_qsa.Qwen4ExpQSABackend  # type: ignore[attr-define
 
 QSA_INDEXER_KERNEL_BLOCK_SIZE = 512
 QSAKVCache: TypeAlias = tuple[torch.Tensor, torch.Tensor]
+
+
+def _allow_qsa_source_row_map(skip_topk: bool) -> bool:
+    """Defer PCP row restoration only for plain eager execution.
+
+    Fused consumers can read rank-major gathered rows through source_row_map
+    without materializing an index_select. A captured full graph cannot retain
+    a request-specific map, so graph warmup/capture keeps logical-order rows.
+    """
+    if not use_qsa_hotpath() or skip_topk:
+        return False
+    if is_forward_context_available() and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE:
+        return False
+    npu = getattr(torch, "npu", None)
+    is_capturing = getattr(npu, "is_current_stream_capturing", None)
+    return not (callable(is_capturing) and is_capturing())
 
 
 class AscendQwen4ExpQSAQKVIndexerLinear(AscendMergedColumnParallelLinear):
@@ -599,7 +615,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             raw_metadata = raw_metadata.write_metadata
             compressed_metadata = compressed_metadata.write_metadata
             num_write_tokens = raw_metadata.num_actual_tokens
-            allow_source_row_map = use_qsa_hotpath() and not self.skip_topk
+            allow_source_row_map = _allow_qsa_source_row_map(self.skip_topk)
             if pcp_payload is not None:
                 gathered_payload, source_row_map = _gather_pcp_cache_rows_for_store(
                     pcp_payload,
@@ -1531,7 +1547,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 local_main_kv,
                 pcp_context,
                 main_metadata.slot_mapping.shape[0],
-                allow_source_row_map=use_qsa_hotpath() and not self.indexer.skip_topk,
+                allow_source_row_map=_allow_qsa_source_row_map(self.indexer.skip_topk),
             )
             write_key, write_value = gathered_main_kv.unbind(dim=1)
         can_fuse_main_store = self._can_fuse_main_kv_store(

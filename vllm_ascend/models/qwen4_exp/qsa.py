@@ -1627,7 +1627,10 @@ def _qsa_shared_dynamic_quant_with_output(
     if (
         layer.use_fused_qsa_prepare
         and can_fuse_qsa_separate_projection_prepare(layer.qkv_proj, layer.indexer.index_qk_proj)
-        and not layer.layer_name.startswith("mtp.")
+        # Eager MTP uses the same BF16 projection contract. During capture,
+        # retain its established rotary-workspace fallback until the complete
+        # MTP graph/cache lifetime is independently validated.
+        and (not layer.layer_name.startswith("mtp.") or not torch.npu.is_current_stream_capturing())
         and layer._main_fused_norm_rope_eligible(qkv, positions)
     ):
         index_projection, _ = layer.indexer.index_qk_proj(prepared)

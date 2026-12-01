@@ -157,8 +157,8 @@ def test_opaque_owner_forwards_shared_prefix_to_indexer(model_methods, pcp, fuse
     indexer = SimpleNamespace(
         _metadata=lambda: (metadata, metadata),
         project_qk=project_qk,
-        _update_and_compress=lambda *args: None,
-        _select=lambda x, metadata, out: x,
+        _update_and_compress=lambda *args, **kwargs: None,
+        _select=lambda x, metadata, out, **kwargs: x,
         skip_topk=False,
     )
 
@@ -177,6 +177,7 @@ def test_opaque_owner_forwards_shared_prefix_to_indexer(model_methods, pcp, fuse
         output.copy_(selected[:, :2].view(3, 1, 2))
 
     layer = SimpleNamespace(
+        fuse_indexer_projection=False,
         qkv_proj=main,
         num_heads=1,
         num_kv_heads=1,

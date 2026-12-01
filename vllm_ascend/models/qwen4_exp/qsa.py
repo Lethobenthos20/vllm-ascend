@@ -1268,14 +1268,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             mapper = WeightsMapper(orig_to_new_stacked={"indexer.index_qk_proj.": ("qkv_proj.", 3)})
         return AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
 
-    def _num_actual_tokens(self) -> int:
-        metadata = get_forward_context().attn_metadata
-        if isinstance(metadata, list):
-            metadata = metadata[0]
-        if not isinstance(metadata, dict):
-            return 0
-        return cast(QSAIndexerMetadataProtocol, metadata[self.layer_name]).num_actual_tokens
-
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
         projection_eligible = self.fuse_indexer_projection or can_reuse_qsa_dynamic_quant(
             self.qkv_proj, self.indexer.index_qk_proj
@@ -1302,7 +1294,12 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(
                 flat_output,
                 gate.view(rows, -1),
-                self._num_actual_tokens(),
+                # Shape is available during Dynamo tracing. Reading runtime
+                # attention metadata here folds its profiling value (zero)
+                # into the compiled graph and clears every decoded QSA row.
+                # _dispatch_qsa already initializes graph-padding output, and
+                # the projection writes the gate for every physical row.
+                rows,
             )
             gated = flat_output
         else:

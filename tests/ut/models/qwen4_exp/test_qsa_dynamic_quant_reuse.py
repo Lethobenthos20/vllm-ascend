@@ -179,6 +179,7 @@ def test_opaque_owner_forwards_shared_prefix_to_indexer(model_methods, pcp, fuse
     layer = SimpleNamespace(
         fuse_indexer_projection=False,
         qkv_proj=main,
+        indexer=SimpleNamespace(index_qk_proj=side),
         num_heads=1,
         num_kv_heads=1,
         head_dim=2,
@@ -228,3 +229,4 @@ def test_widened_projection_keeps_int8_contract_for_mxfp8_reuse(projection):
         layer.quant_method.quant_method = AscendW8A8MXFP8DynamicLinearMethod()
     assert projection.can_reuse_qsa_dynamic_quant(main, side)
     assert not projection.can_fuse_qsa_qkv_indexer_projection(main, side)
+    assert projection.can_fuse_qsa_separate_projection_prepare(main, side)

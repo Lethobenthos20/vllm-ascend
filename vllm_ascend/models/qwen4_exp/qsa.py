@@ -79,6 +79,7 @@ from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
 from .lightning_indexer import QSAIndexerMetadataProtocol, qsa_select_paged_tokens_lightning_v2
 from .qsa_projection_quant import (
     can_fuse_qsa_qkv_indexer_projection,
+    can_fuse_qsa_separate_projection_prepare,
     can_reuse_qsa_dynamic_quant,
     can_share_qsa_quant_input,
     prepare_qsa_dynamic_quant,
@@ -1412,8 +1413,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         projection: torch.Tensor,
         positions: torch.Tensor,
         gate_out: torch.Tensor,
+        index_projection: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Split and prepare main QKV and Indexer QK in one Triton launch."""
+        """Prepare main QKV and Indexer QK, preserving packed PCP outputs."""
         cache = self.rotary_emb._match_cos_sin_cache_dtype(projection)  # noqa: SLF001
         return torch.ops.vllm.triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(
             projection=projection,
@@ -1432,6 +1434,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             index_eps=self.indexer.q_layernorm.variance_epsilon,
             mrope_section=list(self.rotary_emb.mrope_section),
             rope_dim=self.rotary_emb.rotary_dim,
+            index_projection=index_projection,
         )
 
     def bind_kv_cache(self, kv_cache: QSAKVCache) -> None:
@@ -1482,6 +1485,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         gate: torch.Tensor | None = None,
         prepared_input: PreparedLinearInput | None = None,
         fused_projection: torch.Tensor | None = None,
+        index_projection: torch.Tensor | None = None,
     ) -> None:
         metadata = get_forward_context().attn_metadata
         if isinstance(metadata, list):
@@ -1514,7 +1518,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             if gate is None:
                 raise RuntimeError("Fused QSA projection preparation requires an output gate")
             q, main_kv_payload, projected_index_query, projected_index_key, indexer_pcp_payload = (
-                self._project_qkv_indexer_gate(fused_projection, positions, gate)
+                self._project_qkv_indexer_gate(fused_projection, positions, gate, index_projection)
             )
             query = q.view(-1, self.num_heads, self.head_dim)
             key = main_kv_payload[:, 0].view(-1, self.num_kv_heads, self.head_dim)
@@ -1636,6 +1640,25 @@ def _qsa_shared_dynamic_quant_with_output(
         return
     prepared = prepare_qsa_dynamic_quant(layer.qkv_proj, hidden_states)
     qkv, _ = layer.qkv_proj(prepared)
+    if (
+        layer.use_fused_qsa_prepare
+        and can_fuse_qsa_separate_projection_prepare(layer.qkv_proj, layer.indexer.index_qk_proj)
+        and not layer.layer_name.startswith("mtp.")
+        and layer._main_fused_norm_rope_eligible(qkv, positions)
+    ):
+        index_projection, _ = layer.indexer.index_qk_proj(prepared)
+        layer._run_qsa(
+            hidden_states,
+            positions,
+            None,
+            None,
+            None,
+            output,
+            gate=gate,
+            fused_projection=qkv,
+            index_projection=index_projection,
+        )
+        return
     if layer.use_fused_qsa_prepare:
         layer._run_qsa(hidden_states, positions, None, None, None, output, qkv=qkv, gate=gate, prepared_input=prepared)
     else:

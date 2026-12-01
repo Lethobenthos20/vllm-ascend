@@ -73,6 +73,7 @@ def test_qsa_restores_before_updates_and_opens_prefetch_after_updates(monkeypatc
     class Indexer:
         raw_key_cache = SimpleNamespace(prefix="raw")
         output_width = 4
+        skip_topk = False
 
         def __call__(self, *args, **kwargs):
             order.append("indexer_update")
@@ -80,6 +81,7 @@ def test_qsa_restores_before_updates_and_opens_prefetch_after_updates(monkeypatc
             return selected, None
 
     owner = SimpleNamespace(
+        _can_fuse_main_kv_store=lambda *args: False,
         layer_name="main",
         kv_cache=(torch.zeros(1), torch.zeros(1)),
         indexer=Indexer(),
@@ -98,7 +100,7 @@ def test_qsa_restores_before_updates_and_opens_prefetch_after_updates(monkeypatc
     assert all(actual is expected for actual, expected in zip(saved[0][1], owner.kv_cache, strict=True))
 
 
-def test_generic_fused_compression_survives_outside_row_tile_specialization(monkeypatch):
+def test_unsupported_compression_ratio_preserves_normalize_and_store_order(monkeypatch):
     layer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
     torch.nn.Module.__init__(layer)
     layer.compress_ratio = 8
@@ -122,14 +124,22 @@ def test_generic_fused_compression_survives_outside_row_tile_specialization(monk
 
     def compress(*args, **kwargs):
         assert args[8] == 8
-        assert kwargs["compressed_cache"] is compressed_cache
+        assert not kwargs
         seen.append("compress")
+        return torch.zeros(1, 1, 128), torch.zeros(1, 1, 3)
 
-    monkeypatch.setattr(qsa, "qsa_compress_groups_with_ratio", compress)
-    monkeypatch.setattr(qsa, "_store_qsa_cache_rows", lambda *args: seen.append("raw-store"))
-    layer.normalize_compressed_keys = lambda *args: pytest.fail("Generic fusion was decomposed")
+    monkeypatch.setattr(qsa, "_compress_qsa_groups", compress)
+    monkeypatch.setattr(
+        qsa, "_store_qsa_cache_rows",
+        lambda cache, *args: seen.append("compressed-store" if cache is compressed_cache else "raw-store"),
+    )
+    def normalize(pooled, positions):
+        seen.append("normalize")
+        return pooled
+
+    layer.normalize_compressed_keys = normalize
     layer._update_and_compress(torch.zeros(4, 1, 128, dtype=torch.bfloat16), torch.arange(4), metadata, metadata)
-    assert seen == ["compress", "raw-store"]
+    assert seen == ["compress", "normalize", "compressed-store", "raw-store"]
 
 
 def test_qsa_empty_batch_clears_all_output():

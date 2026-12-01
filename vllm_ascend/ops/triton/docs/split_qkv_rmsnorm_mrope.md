@@ -124,7 +124,9 @@ columns bit-pack 128 BF16 K elements; the last three columns store RoPE position
 Consumers may gather the payload once and restore its row mapping, rather than
 gathering K and positions separately. Positions can have one axis or three axes,
 including non-contiguous axis views. Model integration selects the separate-input
-path for compatible MXFP8 projections and retains the existing MTP fallback.
+path for compatible MXFP8 projections, including eager MTP. MTP graph capture
+retains the existing rotary-workspace fallback; a single operator replay test
+does not validate the complete model's captured workspace lifetime.
 
 Input widths and head counts remain JIT specializations. Token counts and rotary
 strides keep the existing non-specialization controls; the optional input adds one

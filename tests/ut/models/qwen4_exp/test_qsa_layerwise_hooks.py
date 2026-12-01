@@ -243,3 +243,31 @@ def test_canonical_text_positions_keep_compressed_cache_fused(monkeypatch, posit
         positions = positions.repeat(3, 1)
     layer._update_and_compress(torch.zeros(4, 1, 128, dtype=torch.bfloat16), positions, metadata, metadata)
     assert calls == ["compress", "store", "store"]
+
+
+@pytest.mark.parametrize("heads", [1, 2, 4])
+def test_joint_store_view_preserves_descriptor_storage_and_strides(monkeypatch, heads):
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
+    # Multiple owners share each descriptor block; keep the noncompact block
+    # stride and nonzero value-cache offset when flattening the head dimension.
+    storage = torch.zeros(3, 2, 8, heads, 16, dtype=torch.bfloat16)
+    key_cache, value_cache = storage[:, 0], storage[:, 1]
+    key_view = qsa._qsa_cache_store_view(key_cache)
+    value_view = qsa._qsa_cache_store_view(value_cache)
+    for original, view in [(key_cache, key_view), (value_cache, value_view)]:
+        assert view.shape == (3, 8, 1, heads * 16)
+        assert view.untyped_storage().data_ptr() == original.untyped_storage().data_ptr()
+        assert view.storage_offset() == original.storage_offset()
+        assert view.stride(0) == original.stride(0)
+        assert view.stride(1) == original.stride(1)
+    rows = torch.zeros(4, heads, 16, dtype=torch.bfloat16)
+    slots = torch.arange(4, dtype=torch.int64)
+    assert qsa.AscendQwen4ExpQSAAttention._can_fuse_main_kv_store(
+        rows, rows, key_view, value_view, slots, 4, None, False
+    )
+
+
+def test_joint_store_view_leaves_non_dense_heads_on_fallback():
+    cache = torch.zeros(3, 2, 8, 16).transpose(1, 2)
+    assert cache.shape == (3, 8, 2, 16)
+    assert qsa._qsa_cache_store_view(cache) is cache

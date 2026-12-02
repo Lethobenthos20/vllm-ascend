@@ -17,6 +17,7 @@ from vllm_ascend.quantization.quant_type import QuantType
 @pytest.fixture(autouse=True)
 def reset_mc2_tokens_capacity(monkeypatch):
     monkeypatch.setattr(afc, "_mc2_tokens_capacity", None)
+    monkeypatch.setattr(afc, "_mc2_rank_tokens_capacity", None)
     monkeypatch.setattr(afc, "_reserved_mc2_mask", None)
     monkeypatch.setattr(
         afc,
@@ -57,6 +58,7 @@ def _make_vllm_config(
     )
     parallel_config = SimpleNamespace(
         enable_expert_parallel=enable_expert_parallel,
+        use_sequence_parallel_moe=False,
         world_size_across_dp=world_size,
         pipeline_parallel_size=pipeline_parallel_size,
         tensor_parallel_size=tensor_parallel_size,
@@ -212,6 +214,24 @@ def test_pp_megamoe_capacity_with_real_parallel_config(monkeypatch):
     config = SimpleNamespace(parallel_config=parallel)
     # No fabricated AscendConfig fields: this config is also used at runtime.
     assert afc.get_mc2_rank_tokens_capacity(config, 2240) >= 2048
+
+
+def test_megamoe_rank_capacity_frozen_before_local_draft_config(monkeypatch):
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
+    monkeypatch.setattr(afc, "get_pcp_profile_num_tokens", lambda *_: 2240)
+    monkeypatch.setattr(
+        afc,
+        "get_ascend_config",
+        lambda: SimpleNamespace(enable_prefill_mc2=True, enable_fused_mc2=1),
+    )
+    target = _make_vllm_config(tensor_parallel_size=2, pipeline_parallel_size=2)
+    target.parallel_config.use_sequence_parallel_moe = True
+    afc.set_mc2_tokens_capacity(target, max_num_reqs=48, uniform_decode_query_len=4)
+    draft = _make_vllm_config(tensor_parallel_size=2, pipeline_parallel_size=1)
+    draft.parallel_config.use_sequence_parallel_moe = True
+    # The last PP stage must not size its shared buffer from a local PP=1 copy.
+    assert afc.get_mc2_rank_tokens_capacity(target, 2240) == 2240
+    assert afc.get_mc2_rank_tokens_capacity(draft, 2240) == 2240
 
 
 def test_non_sp_megamoe_rank_capacity_keeps_operator_limit(monkeypatch):

@@ -188,6 +188,26 @@ def test_set_mc2_tokens_capacity_without_cudagraph_aligns_per_tp_rank():
     assert afc.get_mc2_tokens_capacity() == 600
 
 
+@pytest.mark.parametrize("mega_moe", [False, True])
+@pytest.mark.parametrize("flashcomm", [False, True])
+@pytest.mark.parametrize("sequence_parallel", [False, True])
+def test_mc2_rank_capacity_requires_effective_sequence_parallelism(monkeypatch, mega_moe, flashcomm, sequence_parallel):
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: mega_moe)
+    monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(enable_flashcomm1=flashcomm))
+    config = _make_vllm_config(tensor_parallel_size=2, pipeline_parallel_size=2)
+    config.parallel_config.use_sequence_parallel_moe = sequence_parallel
+    expected = 2240 if mega_moe and not (flashcomm and sequence_parallel) else 1120
+    assert afc.get_mc2_rank_tokens_capacity(config, 2240) == expected
+
+
+def test_non_sp_megamoe_rank_capacity_keeps_operator_limit(monkeypatch):
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
+    monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(enable_flashcomm1=False))
+    config = _make_vllm_config(tensor_parallel_size=8)
+    config.parallel_config.use_sequence_parallel_moe = True
+    assert afc.get_mc2_rank_tokens_capacity(config, 131072) == 16384
+
+
 def test_set_mc2_tokens_capacity_with_cudagraph_uses_capture_size_and_aligns(monkeypatch):
     monkeypatch.setattr(
         afc,

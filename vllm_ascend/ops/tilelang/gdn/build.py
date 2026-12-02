@@ -14,6 +14,9 @@ from .compiler import compile_one, digest
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--key-heads", type=int, default=8)
+    parser.add_argument("--value-heads", type=int, default=24)
+    parser.add_argument("--without-post-norm", action="store_true")
     args = parser.parse_args()
     if os.environ.get("ASCEND_RT_VISIBLE_DEVICES") != "-1":
         raise RuntimeError("Set ASCEND_RT_VISIBLE_DEVICES=-1 for offline compilation")
@@ -29,12 +32,15 @@ def main():
     if (root / "manifest.json").exists():
         raise ValueError("Use a new output directory; do not overwrite a serving bundle")
     entries = {}
-    for name, post in (("prepare", None), ("ho_core", False), ("ho_norm", True)):
+    variants = [("prepare", None), ("ho_core", False)]
+    if not args.without_post_norm:
+        variants.append(("ho_norm", True))
+    for name, post in variants:
         if post is None:
-            func = prepare(8, 24, 256, "bfloat16")
+            func = prepare(args.key_heads, args.value_heads, 256, "bfloat16")
             readonly = {"Q", "K", "V", "G", "B", "MaskStrict", "GateIndex", "BetaIndex", "Desc"}
         else:
-            func = recurrent(24, 256, 128, 8192, "float32", True, post_norm=post)
+            func = recurrent(args.value_heads, 256, 128, 8192, "float32", True, post_norm=post)
             readonly = {"QP", "KP", "U", "W", "GC", "Desc", "Off", "S0", "MaskIncl", "Z", "Weight"}
         entries[name] = compile_one(func, name, root, readonly)
     source = Path(__file__).resolve().parent
@@ -62,6 +68,7 @@ def main():
             "cann_root": os.environ.get("ASCEND_HOME_PATH"),
         },
         "entries": entries,
+        "model": {"key_heads": args.key_heads, "value_heads": args.value_heads, "head_dim": 128},
         "bridge": {"path": "gdn_bridge.so", "sha256": digest(root / "gdn_bridge.so")},
         "runtime_sources": {
             p.name: digest(p)

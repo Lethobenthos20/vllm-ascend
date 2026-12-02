@@ -55,7 +55,10 @@ class FusedGDNRuntime:
         self.root = Path(root).expanduser().resolve()
         self.chunk, self.post_norm = 64, post_norm
         self.label = "Fused TileLang ChunkGDN"
-        self.entries, self.handles = load_artifacts(self.root, post_norm)
+        self.entries, self.handles, model = load_artifacts(self.root, post_norm)
+        self.key_heads = int(model["key_heads"])
+        self.value_heads = int(model["value_heads"])
+        self.head_dim = int(model["head_dim"])
         specs, outputs = {}, []
         for entry in self.entries.values():
             specs.update(entry["buffers"])
@@ -75,16 +78,14 @@ class FusedGDNRuntime:
             raise ValueError("requires BF16 QKV/processed beta and FP32 gates")
         if not math.isclose(float(scale), 128**-0.5, rel_tol=1e-7):
             raise ValueError("unsupported scale")
-        if getattr(meta, "head_sharded_pcp", False):
-            raise ValueError("PCP not qualified")
         cu = tuple(int(x) for x in meta.cu_seqlens_host)
         rows, off = cached_descriptors(cu, self.chunk)
         ns, nt, nc = len(cu) - 1, cu[-1], len(rows)
-        if tuple(initial.shape) != (ns, 24, 128, 128) or initial.dtype != torch.float32 or not initial.is_contiguous():
-            raise ValueError("initial state requires contiguous FP32 [N,24,V,K]")
+        if tuple(initial.shape) != (ns, self.value_heads, self.head_dim, self.head_dim) or initial.dtype != torch.float32 or not initial.is_contiguous():
+            raise ValueError("initial state does not match the precompiled head contract")
         if nt == 0:
             return (output.unsqueeze(0) if output is not None else v), initial
-        for t, heads, dim in [(q, 8, 128), (k, 8, 128), (v, 24, 128), (g, 24, None), (beta, 24, None)]:
+        for t, heads, dim in [(q, self.key_heads, self.head_dim), (k, self.key_heads, self.head_dim), (v, self.value_heads, self.head_dim), (g, self.value_heads, None), (beta, self.value_heads, None)]:
             shape = tuple(t.shape)
             if len(shape) == (4 if dim else 3):
                 shape = shape[1:]
@@ -97,13 +98,13 @@ class FusedGDNRuntime:
             if z.dtype != q.dtype or weight.dtype != q.dtype or weight.shape != (128,) or not weight.is_contiguous():
                 raise ValueError("unsupported fused norm types/shapes")
             shape = z.shape[1:] if z.ndim == 4 else z.shape
-            if shape != (nt, 24, 128):
+            if shape != (nt, self.value_heads, self.head_dim):
                 raise ValueError("invalid Z token count")
         if output is not None:
             if (
                 output.device != q.device
                 or output.dtype != q.dtype
-                or output.shape != (nt, 24, 128)
+                or output.shape != (nt, self.value_heads, self.head_dim)
                 or not output.is_contiguous()
             ):
                 raise ValueError("invalid dense output")
@@ -127,18 +128,18 @@ class FusedGDNRuntime:
             buffers.update(Z=z, Weight=weight)
         scalars = {"nc": nc, "nseq": ns, "zt": 128, "zh": 128, "zspan": 128}
         for n, t, heads, dim in [
-            ("Q", q, 8, 128),
-            ("K", k, 8, 128),
-            ("V", v, 24, 128),
-            ("G", g, 24, None),
-            ("B", beta, 24, None),
+            ("Q", q, self.key_heads, self.head_dim),
+            ("K", k, self.key_heads, self.head_dim),
+            ("V", v, self.value_heads, self.head_dim),
+            ("G", g, self.value_heads, None),
+            ("B", beta, self.value_heads, None),
         ]:
             st, sh, span = physical_span(t, heads, dim)
             low = n.lower()
             scalars.update({low + "span": span, low + "2_s0": st, low + "_t": st, low + "_h": sh})
             scalars[{"Q": "qh", "K": "khstride", "V": "vh", "G": "gh", "B": "bh"}[n]] = sh
         if self.post_norm:
-            scalars["zt"], scalars["zh"], scalars["zspan"] = physical_span(z, 24, 128)
+            scalars["zt"], scalars["zh"], scalars["zspan"] = physical_span(z, self.value_heads, self.head_dim)
         scalars["z2_s0"] = scalars["zt"]
         self.launch(buffers, scalars)
         ring.consumed(pair[2])
@@ -178,11 +179,11 @@ class FusedGDNRuntime:
         if views is None:
             views = {}
             for n, h, tail in [
-                ("QP", 8, (64, 128)),
-                ("KP", 8, (64, 128)),
-                ("U", 24, (64, 128)),
-                ("W", 24, (64, 128)),
-                ("GC", 24, (64,)),
+                ("QP", self.key_heads, (64, self.head_dim)),
+                ("KP", self.key_heads, (64, self.head_dim)),
+                ("U", self.value_heads, (64, self.head_dim)),
+                ("W", self.value_heads, (64, self.head_dim)),
+                ("GC", self.value_heads, (64,)),
             ]:
                 total = h * nc
                 for size in tail:

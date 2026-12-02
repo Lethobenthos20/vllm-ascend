@@ -46,4 +46,5 @@ def load_artifacts(root, post_norm):
         handles[name] = torch.ops.ascend_tilelang_gdn.load_kernel(
             str(path), "fused_chunkgdn_" + name, len(entry["inputs"]) + len(entry["outputs"]), len(entry["scalars"])
         )
-    return entries, handles
+    model = manifest.get("model", {"key_heads": 8, "value_heads": 24, "head_dim": 128})
+    return entries, handles, model

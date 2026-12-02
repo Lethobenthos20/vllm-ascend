@@ -28,7 +28,11 @@ def try_fused_prefill(layer, q, k, v, g, beta, initial, meta, output, z):
         fuse_norm, _ = is_supported(
             q, k, v, g, beta, initial, scale, meta, is_a3=True, eager=True, post_norm=True, z=z, weight=norm.weight
         )
-    result, state = get_runtime(fuse_norm, config.artifact_dir)(
+    runtime = get_runtime(fuse_norm, config.artifact_dir)
+    if runtime.key_heads != q.shape[-2] or runtime.value_heads != v.shape[-2]:
+        logger.warning_once("Fused ChunkGDN falls back to FLA: artifact_head_contract")
+        return None
+    result, state = runtime(
         q,
         k,
         v,

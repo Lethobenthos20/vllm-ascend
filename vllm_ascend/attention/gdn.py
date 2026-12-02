@@ -540,6 +540,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         2. Core attention (custom op)
         3. Output projection
         """
+        head_sharded_pcp = hasattr(getattr(self, "out_proj", None), "pcp_group")
         pcp_group = getattr(self.out_proj, "pcp_group", None)
         if pcp_group is not None:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
@@ -599,7 +600,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             config.backend == "tilelang_fused"
             and get_current_hardware_profile().supports(HardwareCapability.TILELANG_FUSED_GDN_PREFILL)
             and self.model_config.enforce_eager
-            and pcp_group is None
+            and (pcp_group is None or head_sharded_pcp)
             and metadata is not None
             and metadata.num_decodes == 0
             and metadata.num_spec_decodes == 0

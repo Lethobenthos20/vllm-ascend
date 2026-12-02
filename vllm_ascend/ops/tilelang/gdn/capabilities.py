@@ -7,8 +7,6 @@ import torch
 
 MAX_TOKENS = 8192
 MAX_SEQUENCES = 128
-KEY_HEADS = 8
-VALUE_HEADS = 24
 HEAD_DIM = 128
 
 
@@ -19,8 +17,8 @@ def is_supported(q, k, v, g, beta, initial_state, scale, meta, *, is_a3, eager, 
         return False, "device"
     if any(t.dtype != torch.bfloat16 for t in [q, k, v, beta]) or g.dtype != torch.float32:
         return False, "input_dtype"
-    if meta is None or getattr(meta, "head_sharded_pcp", False):
-        return False, "metadata_or_PCP"
+    if meta is None:
+        return False, "metadata"
     cu = getattr(meta, "cu_seqlens_host", None)
     if not isinstance(cu, (tuple, list)) or len(cu) < 2:
         return False, "host_boundaries"
@@ -31,12 +29,16 @@ def is_supported(q, k, v, g, beta, initial_state, scale, meta, *, is_a3, eager, 
         return False, "capacity"
     if not isinstance(scale, (int, float)) or not math.isclose(scale, HEAD_DIM**-0.5, rel_tol=1e-7):
         return False, "scale"
+    key_heads = q.shape[-2]
+    value_heads = v.shape[-2]
+    if key_heads < 1 or value_heads != 3 * key_heads:
+        return False, "head_relation"
     for tensor, heads, dimension in [
-        (q, KEY_HEADS, HEAD_DIM),
-        (k, KEY_HEADS, HEAD_DIM),
-        (v, VALUE_HEADS, HEAD_DIM),
-        (g, VALUE_HEADS, None),
-        (beta, VALUE_HEADS, None),
+        (q, key_heads, HEAD_DIM),
+        (k, key_heads, HEAD_DIM),
+        (v, value_heads, HEAD_DIM),
+        (g, value_heads, None),
+        (beta, value_heads, None),
     ]:
         shape = tuple(tensor.shape)
         rank = 3 if dimension else 2
@@ -56,7 +58,7 @@ def is_supported(q, k, v, g, beta, initial_state, scale, meta, *, is_a3, eager, 
     if (
         initial_state.dtype != torch.float32
         or not initial_state.is_contiguous()
-        or tuple(initial_state.shape) != (sequences, VALUE_HEADS, HEAD_DIM, HEAD_DIM)
+        or tuple(initial_state.shape) != (sequences, value_heads, HEAD_DIM, HEAD_DIM)
     ):
         return False, "state_contract"
     if post_norm:
@@ -67,6 +69,6 @@ def is_supported(q, k, v, g, beta, initial_state, scale, meta, *, is_a3, eager, 
         shape = tuple(z.shape)
         if len(shape) == 4 and shape[0] == 1:
             shape = shape[1:]
-        if shape != (tokens, VALUE_HEADS, HEAD_DIM) or tuple(weight.shape) != (HEAD_DIM,) or not weight.is_contiguous():
+        if shape != (tokens, value_heads, HEAD_DIM) or tuple(weight.shape) != (HEAD_DIM,) or not weight.is_contiguous():
             return False, "norm_shape"
     return True, "supported"

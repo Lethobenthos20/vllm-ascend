@@ -3119,7 +3119,8 @@ def test_shared_gate_add_requires_local_complete_outputs(monkeypatch, constraint
     assert runner._shared_gate_add_enabled is (constraint is None)
 
 
-def test_shared_gate_add_waits_only_after_gate_projection(monkeypatch):
+@pytest.mark.parametrize("device_name", ["A2", "A3", "A5"])
+def test_shared_gate_add_waits_only_after_gate_projection(monkeypatch, device_name):
     events = []
     hidden = torch.randn(2, 4)
     shared = torch.randn_like(hidden)
@@ -3138,6 +3139,12 @@ def test_shared_gate_add_waits_only_after_gate_projection(monkeypatch):
         events.append("combine")
         return expected
 
+    def combine_shard(s, g, r, offset):
+        assert offset == 0
+        return combine(s, g, r)
+
+    device = getattr(shared_experts_module.AscendDeviceType, device_name)
+    monkeypatch.setattr(shared_experts_module, "get_ascend_device_type", lambda: device)
     expert = shared_experts_module.AscendSharedExperts.__new__(shared_experts_module.AscendSharedExperts)
     expert.layer = SimpleNamespace(expert_gate=project)
     expert.moe_config = SimpleNamespace(tp_group=SimpleNamespace(world_size=1))
@@ -3146,7 +3153,10 @@ def test_shared_gate_add_waits_only_after_gate_projection(monkeypatch):
     monkeypatch.setitem(
         sys.modules,
         "vllm_ascend.ops.triton.qwen4_exp.moe_gate_add",
-        SimpleNamespace(shared_expert_gate_add=combine),
+        SimpleNamespace(
+            shared_expert_gate_add=combine if device_name != "A5" else None,
+            shared_expert_gate_add_shard=combine_shard if device_name == "A5" else None,
+        ),
     )
     assert expert._apply_output_gate(hidden, shared, (routed, ready)) is expected
     assert events == ["gate", "wait", "combine"]

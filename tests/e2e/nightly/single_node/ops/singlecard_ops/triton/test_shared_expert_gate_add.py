@@ -2,10 +2,16 @@
 import pytest
 import torch
 
-from vllm_ascend.ops.triton.qwen4_exp.moe_gate_add import shared_expert_gate_add, shared_expert_gate_add_shard
+from vllm_ascend.ops.triton.qwen4_exp.moe_gate_add import (
+    shared_expert_gate_add,
+    shared_expert_gate_add_shard,
+)
 
 
-@pytest.mark.parametrize("rows,width", [(0, 2560), (1, 128), (32, 2560), (1792, 2560), (2048, 2560), (7, 129)])
+@pytest.mark.parametrize(
+    "rows,width",
+    [(0, 2560), (1, 128), (32, 2560), (1792, 2560), (2048, 2560), (7, 129)],
+)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @torch.inference_mode()
 def test_shared_expert_gate_add(rows, width, dtype):
@@ -20,7 +26,15 @@ def test_shared_expert_gate_add(rows, width, dtype):
 
 
 @pytest.mark.parametrize(
-    "tp_size,rows,width", [(2, 1, 128), (4, 1, 128), (2, 7, 2560), (4, 127, 2560), (2, 128, 2560), (4, 128, 10240)]
+    "tp_size,rows,width",
+    [
+        (2, 1, 128),
+        (4, 1, 128),
+        (2, 7, 2560),
+        (4, 127, 2560),
+        (2, 128, 2560),
+        (4, 128, 10240),
+    ],
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @torch.inference_mode()
@@ -34,10 +48,46 @@ def test_shared_expert_gate_add_shard_before_gather(tp_size, rows, width, dtype)
         offset = rank * local_rows
         shards.append(
             shared_expert_gate_add_shard(
-                shared[offset : offset + local_rows], gate[offset : offset + local_rows], routed, offset
+                shared[offset : offset + local_rows],
+                gate[offset : offset + local_rows],
+                routed,
+                offset,
             )
         )
     actual = torch.cat(shards)[:rows]
     expected = torch.sigmoid(gate[:rows]) * shared[:rows] + routed
     tolerance = 1e-5 if dtype == torch.float32 else 2e-3 if dtype == torch.float16 else 2e-2
     torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
+
+
+@pytest.mark.parametrize("rows,width", [(1, 129), (2, 2560), (7, 2560), (16, 2560), (31, 2560), (32, 2560)])
+@pytest.mark.parametrize("graph_mode", [False, True])
+@torch.inference_mode()
+def test_shard_bf16_preserves_intermediate_rounding(rows, width, graph_mode):
+    torch.manual_seed(1021)
+    shared = torch.randn(rows, width + 16, device="npu", dtype=torch.bfloat16)[:, :width]
+    routed = torch.randn(rows + 1, width + 32, device="npu", dtype=torch.bfloat16)[:, :width]
+    gate = torch.ones(rows, 3, device="npu", dtype=torch.bfloat16)[:, 1:2]
+    # This value fails if the rounded sigmoid or product is promoted away.
+    shared[:, 0] = 0.5546875
+    routed[1:, 0] = -0.234375
+    expected = torch.sigmoid(gate) * shared + routed[1:]
+    actual = shared_expert_gate_add_shard(shared, gate, routed, 1)
+    if graph_mode:
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            actual = shared_expert_gate_add_shard(shared, gate, routed, 1)
+        graph.replay()
+        torch.npu.synchronize()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_shard_sigmoid_all_finite_bf16_values():
+    gate = torch.arange(65536, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+    gate = gate[torch.isfinite(gate)].reshape(-1, 1).npu()
+    shared = torch.ones_like(gate)
+    routed = torch.zeros_like(gate)
+    actual = shared_expert_gate_add_shard(shared, gate, routed, 0)
+    torch.testing.assert_close(actual, torch.sigmoid(gate), rtol=0, atol=0)

@@ -192,22 +192,25 @@ def test_set_mc2_tokens_capacity_without_cudagraph_aligns_per_tp_rank():
 
 @pytest.mark.parametrize("mega_moe", [False, True])
 @pytest.mark.parametrize("pp_size", [1, 2])
+@pytest.mark.parametrize("pcp_size", [1, 2])
 @pytest.mark.parametrize("sequence_parallel", [False, True])
-def test_mc2_rank_capacity_covers_pp_local_rows(monkeypatch, mega_moe, pp_size, sequence_parallel):
+def test_mc2_rank_capacity_covers_pp_local_rows(monkeypatch, mega_moe, pp_size, pcp_size, sequence_parallel):
     monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: mega_moe)
     config = _make_vllm_config(tensor_parallel_size=2, pipeline_parallel_size=pp_size)
     config.parallel_config.use_sequence_parallel_moe = sequence_parallel
-    expected = 2240 if mega_moe and (pp_size > 1 or not sequence_parallel) else 1120
+    config.parallel_config.prefill_context_parallel_size = pcp_size
+    expected = 2240 if mega_moe and (pp_size > 1 or pcp_size > 1 or not sequence_parallel) else 1120
     assert afc.get_mc2_rank_tokens_capacity(config, 2240) == expected
 
 
-def test_pp_megamoe_capacity_with_real_parallel_config(monkeypatch):
+@pytest.mark.parametrize("pp_size", [1, 2])
+def test_pp_megamoe_capacity_with_real_parallel_config(monkeypatch, pp_size):
     from vllm.config import ParallelConfig
 
     monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
     parallel = ParallelConfig(
         tensor_parallel_size=2,
-        pipeline_parallel_size=2,
+        pipeline_parallel_size=pp_size,
         prefill_context_parallel_size=2,
         enable_expert_parallel=True,
     )

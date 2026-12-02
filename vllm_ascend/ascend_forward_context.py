@@ -315,10 +315,14 @@ def get_mc2_rank_tokens_capacity(vllm_config, capacity: int) -> int:
     if use_cann_megamoe(vllm_config):
         # PP/PCP initialization may pass a full local token extent to MegaMoe,
         # even when the MoE SP configuration property is true. Reserve the
-        # full static bound for PP; do not infer its layout from FlashComm's
+        # full static bound for PP/PCP; do not infer its layout from FlashComm's
         # requested switch or change the model's SP behavior here.
         parallel = vllm_config.parallel_config
-        if parallel.pipeline_parallel_size > 1 or not parallel.use_sequence_parallel_moe:
+        if (
+            parallel.pipeline_parallel_size > 1
+            or parallel.prefill_context_parallel_size > 1
+            or not parallel.use_sequence_parallel_moe
+        ):
             return min(capacity, _MEGA_MOE_TOKENS_PER_RANK_LIMIT)
     return capacity // tp_size
 

@@ -1,0 +1,10 @@
+pr: 18
+entries:
+  - category: performance
+    text: >-
+      Extended Qwen4Exp GDN preparation and shared-expert gate/add fusion
+      coverage to tensor-parallel size one configurations.
+  - category: bugfix
+    text: >-
+      Fixed HC scope selection during Dynamo tracing and initialized empty,
+      padded, or unverified QSA attention output rows conservatively.

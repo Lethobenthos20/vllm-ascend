@@ -12,6 +12,7 @@ from typing import Protocol
 import torch
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 
+from vllm_ascend.models.qwen4_exp.capabilities import use_qsa_hotpath
 from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_lightning_v2_inputs
 from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu
 
@@ -43,6 +44,7 @@ def qsa_select_paged_tokens_lightning_v2(
     main_key_cache: torch.Tensor | None = None,
     main_value_cache: torch.Tensor | None = None,
     main_slot_mapping: torch.Tensor | None = None,
+    main_source_row_map: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Select QSA groups with native request-batched LightningIndexerV2.
 
@@ -59,11 +61,9 @@ def qsa_select_paged_tokens_lightning_v2(
     requests have zero query length when the caller trims the query tensor.
     Generate the Liv2 schedule from the same boundaries used by the kernel.
 
-    Preserve the caller's INT32 output buffer and fill unused entries with -1.
-    For Qwen3.8 (token_topk=2048, compress_ratio=4), each 2051-column row
-    stores 512 logical group IDs and up to three original-token tail IDs
-    in its first 515 columns.
-    Later MTP steps must continue to reuse the buffer without invoking selection.
+    A3 uses a compact INT32 output buffer. Other profiles preserve the
+    established wide layout and clear unused columns before packing. Later MTP
+    steps continue to reuse the buffer without invoking selection.
     """
     # CANN checks even singleton-axis strides strictly. Cache views may have
     # an arbitrary stride on the size-one head axis; normalize metadata only,
@@ -73,14 +73,15 @@ def qsa_select_paged_tokens_lightning_v2(
     # Leave operator input and tiling validation to the upstream implementation.
     rows = query.shape[0]
     requests = attn_metadata.seq_lens.shape[0]
-    output_width = token_topk + compress_ratio - 1
+    hotpath = use_qsa_hotpath()
+    packed_width = token_topk // compress_ratio + compress_ratio - 1
+    output_width = packed_width if hotpath else token_topk + compress_ratio - 1
     if out is None:
         out = torch.empty((rows, output_width), dtype=torch.int32, device=query.device)
-    # Packing only writes the entries that are visible for each query row.
-    # Reset the rest before every real selection so stale/empty values cannot
-    # be interpreted as GBSA block indices.  MTP reuse bypasses this function
-    # through ``skip_topk`` and therefore keeps the step-0 selection intact.
-    out.fill_(-1)
+    elif out.ndim != 2 or out.shape[0] < rows or out.shape[1] != output_width:
+        raise ValueError("QSA selection output does not match the hardware buffer layout")
+    if not hotpath:
+        out.fill_(-1)
     if not rows:
         return out
 
@@ -143,7 +144,6 @@ def qsa_select_paged_tokens_lightning_v2(
         return_value=0,
         **common,
     )
-    packed_width = block_topk + compress_ratio - 1
     pack_args = (
         groups.squeeze(1),
         attn_metadata.logical_positions[:rows],
@@ -153,7 +153,7 @@ def qsa_select_paged_tokens_lightning_v2(
         token_topk,
         out[:rows, :packed_width],
     )
-    if main_key is None:
+    if main_key is None or not hotpath:
         pack_qsa_group_indices_npu(*pack_args)
     else:
         pack_qsa_group_indices_npu(
@@ -163,5 +163,6 @@ def qsa_select_paged_tokens_lightning_v2(
             key_cache=main_key_cache,
             value_cache=main_value_cache,
             slot_mapping=main_slot_mapping,
+            source_row_map=main_source_row_map,
         )
     return out

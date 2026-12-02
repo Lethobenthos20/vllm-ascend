@@ -15,21 +15,14 @@ from torch import nn
 from torch.nn import functional as F
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.activation import SituAndMul
-
-from vllm_ascend import utils as ascend_utils
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
-from vllm_ascend.ops import register_custom_ops as custom_ops
-from vllm_ascend.ops.fused_moe import fused_moe as fused_moe_module
-from vllm_ascend.ops.fused_moe import routed_experts as routed_experts_module
-from vllm_ascend.ops.fused_moe import shared_experts as shared_experts_module
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
     PreparedSharedExpertInput,
     RoutedMoEMilestones,
 )
-from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
 from vllm_ascend.ops.fused_moe.gate_linear import AscendGateLinear
 from vllm_ascend.ops.fused_moe.routed_experts import (
     AscendRoutedExperts,
@@ -41,6 +34,17 @@ from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
     AscendFusedTopKRouter,
 )
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
+from vllm_ascend.quantization.methods.base import PreparedLinearInput
+from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
+from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.utils import vllm_version_is
+
+from vllm_ascend import utils as ascend_utils
+from vllm_ascend.ops import register_custom_ops as custom_ops
+from vllm_ascend.ops.fused_moe import fused_moe as fused_moe_module
+from vllm_ascend.ops.fused_moe import routed_experts as routed_experts_module
+from vllm_ascend.ops.fused_moe import shared_experts as shared_experts_module
+from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
 from vllm_ascend.ops.fused_moe.shared_experts import (
     AscendSharedExperts,
     PreparedSharedExpertExecution,
@@ -48,10 +52,6 @@ from vllm_ascend.ops.fused_moe.shared_experts import (
     SharedExpertParallelMode,
     SubmittedSharedExpertGateUp,
 )
-from vllm_ascend.quantization.methods.base import PreparedLinearInput
-from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
-from vllm_ascend.quantization.quant_type import QuantType
-from vllm_ascend.utils import vllm_version_is
 
 
 def test_prepared_linear_input_import_does_not_cycle_through_moe():
@@ -3140,6 +3140,7 @@ def test_shared_gate_add_waits_only_after_gate_projection(monkeypatch):
 
     expert = shared_experts_module.AscendSharedExperts.__new__(shared_experts_module.AscendSharedExperts)
     expert.layer = SimpleNamespace(expert_gate=project)
+    expert.moe_config = SimpleNamespace(tp_group=SimpleNamespace(world_size=1))
     stream = SimpleNamespace(wait_event=lambda event: events.append("wait") if event is ready else None)
     monkeypatch.setattr(torch.npu, "current_stream", lambda: stream)
     monkeypatch.setitem(
@@ -3454,3 +3455,75 @@ def test_runner_and_shared_execution_use_one_local_gate_contract(tp_size, mode):
         mode is shared_experts_module.SharedExpertParallelMode.TENSOR_PARALLEL and tp_size == 1
     )
     assert shared_experts_module.shared_expert_gate_add_is_local(mode, tp_size) is expected
+
+
+@pytest.mark.parametrize("tp_size", [2, 4])
+@pytest.mark.parametrize("comm", list(MoECommType))
+def test_shared_dp_gate_add_policy_is_static_across_communication_modes(monkeypatch, tp_size, comm):
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    nn.Module.__init__(runner)
+    runner.ascend_shared_experts = SimpleNamespace(
+        layer=SimpleNamespace(expert_gate=object()),
+        parallel_mode=lambda: shared_experts_module.SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY,
+    )
+    runner._plain_tail_add = True
+    runner.routed_scaling_factor = 1
+    runner.routed_output_transform = None
+    runner.moe_config = SimpleNamespace(
+        hidden_dim=128,
+        hidden_dim_unpadded=128,
+        tp_group=SimpleNamespace(world_size=tp_size),
+        is_sequence_parallel=False,
+    )
+    monkeypatch.setattr(AscendMoERunner, "_megamoe_shared_expert_fused", property(lambda _: False))
+    monkeypatch.setattr(fused_moe_module, "_EXTRA_CTX", SimpleNamespace(moe_comm_type=comm))
+    assert runner._shared_gate_add_enabled is True
+
+
+@pytest.mark.parametrize("mode", list(shared_experts_module.SharedExpertParallelMode))
+@pytest.mark.parametrize("reduced", [False, True])
+def test_shared_dp_shard_contract_rejects_partial_and_weight_sharded_values(mode, reduced):
+    expected = reduced and mode is shared_experts_module.SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
+    assert shared_experts_module.shared_expert_gate_add_can_shard(mode, reduced) is expected
+
+
+@pytest.mark.parametrize("comm", [MoECommType.ALLGATHER, MoECommType.MC2, MoECommType.ALLTOALL, MoECommType.FUSED_MC2])
+def test_shared_dp_gate_add_reduces_partial_routed_once_before_join(monkeypatch, comm):
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    nn.Module.__init__(runner)
+    runner.routed_input_transform = runner.routed_output_transform = None
+    runner.routed_scaling_factor = 1
+    runner._plain_tail_add = True
+    runner.moe_config = SimpleNamespace(
+        hidden_dim=4, hidden_dim_unpadded=4, tp_group=SimpleNamespace(world_size=2), is_sequence_parallel=False
+    )
+    hidden = torch.randn(4, 4)
+    routed = torch.randn_like(hidden)
+    reduced = routed + 2
+    combined = torch.randn_like(hidden)
+    prepared = PreparedSharedExpertInput(hidden)
+    mode = SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
+    shared = SimpleNamespace(
+        multistream_overlap=False,
+        layer=SimpleNamespace(expert_gate=object()),
+        parallel_mode=lambda: mode,
+        prepare_input_before_routed=MagicMock(return_value=prepared),
+        forward=MagicMock(return_value=combined),
+    )
+    runner.ascend_shared_experts = shared
+    runner.routed_experts = SimpleNamespace(forward_impl=MagicMock(return_value=(routed, RoutedMoEMilestones())))
+    runner._sequence_parallel_context = lambda: nullcontext()
+    runner._prepare_router_and_milestones = lambda prepared, hidden, logits: (logits, None, None, None)
+    monkeypatch.setattr(AscendMoERunner, "_megamoe_shared_expert_fused", property(lambda _: False))
+    monkeypatch.setattr(fused_moe_module, "_EXTRA_CTX", SimpleNamespace(moe_comm_type=comm))
+    reducer = MagicMock(return_value=reduced)
+    monkeypatch.setattr(fused_moe_module, "tensor_model_parallel_all_reduce", reducer)
+    first, last = runner._forward_impl(hidden, torch.randn(4, 3), None)
+    assert first is None and last is combined
+    if comm is MoECommType.ALLGATHER:
+        reducer.assert_called_once_with(routed)
+        assert shared.forward.call_args.kwargs["routed_output"] is reduced
+    else:
+        reducer.assert_not_called()
+        assert shared.forward.call_args.kwargs["routed_output"] is routed
+    assert shared.forward.call_args.kwargs["routed_output_is_reduced"] is True

@@ -28,3 +28,33 @@ Correctness reference and test:
 
 Run on NPU with `pytest -q` and the test path above. No performance result
 is claimed until matched single-operator and model profiling is collected.
+
+
+## Replicated shared-expert token shards
+
+`shared_expert_gate_add_shard(shared, gate, routed, routed_row_offset)` accepts
+complete shared-expert values for a contiguous token shard and the complete,
+already-reduced routed tensor. The output shard is gathered with the existing
+TP all-gather; padding rows are trimmed by the original finalizer. Routed loads
+past the live row count are masked. This interface never accepts TP-partial
+shared weights or unreduced routed outputs.
+
+The runner enables this path only for `SHARED_EXPERT_DATA_PARALLEL_ONLY`.
+MC2, ALLTOALL and FUSED_MC2 already reduce routed output. ALLGATHER without SP
+moves the original routed TP reduction inside the opaque forward entry, before
+joining token shards. The outer graph skips a second reduction. Fusion policy
+is static across communication modes, avoiding a graph specialization that
+could accidentally omit shared output when a later step changes mode. Routed transforms, scaling and hidden
+padding retain the existing fusion guards. Existing SP+SEDP and TP1 paths are
+unchanged. Stream readiness is joined only after gate projection, before the
+first routed tensor read.
+
+`routed_rows` and `routed_row_offset` are runtime scalar arguments marked
+`do_not_specialize`; they do not introduce a new Triton variant per batch or TP
+rank. The existing row/feature tile selection and dtype specializations remain.
+
+Tests: `test_shared_expert_gate_add_shard_before_gather` covers TP2/TP4 token
+partitioning, odd row counts, masked final shards, independent row strides,
+BF16/FP32 and 128/2560/10240 features. CPU runner tests cover every communication
+mode, reduction guard and rejected weight-sharded layouts. Operator timing and
+end-to-end profiling evidence are recorded separately in the experiment report.

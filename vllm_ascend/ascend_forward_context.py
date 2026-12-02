@@ -234,11 +234,12 @@ def set_ascend_forward_context(
 
 
 _mc2_tokens_capacity: int | None = None
+_mc2_rank_tokens_capacity: int | None = None
 _reserved_mc2_mask: torch.Tensor | None = None
 
 
 def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len):
-    global _mc2_tokens_capacity
+    global _mc2_tokens_capacity, _mc2_rank_tokens_capacity
     if _mc2_tokens_capacity is not None:
         return
 
@@ -297,6 +298,7 @@ def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len)
     else:
         num_tokens_per_tp_rank = min(num_tokens_per_tp_rank, _MC2_TOKENS_PER_RANK_LIMIT)
     _mc2_tokens_capacity = num_tokens_per_tp_rank * tp_size
+    _mc2_rank_tokens_capacity = get_mc2_rank_tokens_capacity(vllm_config, _mc2_tokens_capacity)
 
 
 def get_mc2_tokens_capacity():
@@ -305,6 +307,10 @@ def get_mc2_tokens_capacity():
 
 def get_mc2_rank_tokens_capacity(vllm_config, capacity: int) -> int:
     """Resolve a rank-invariant bound for the dispatcher's actual row layout."""
+    # Freeze from the runner's target config. Local MTP models on the last PP
+    # stage use a PP=1 config copy, but share these communication resources.
+    if _mc2_rank_tokens_capacity is not None:
+        return _mc2_rank_tokens_capacity
     tp_size = vllm_config.parallel_config.tensor_parallel_size
     if use_cann_megamoe(vllm_config):
         # PP/PCP initialization may pass a full local token extent to MegaMoe,

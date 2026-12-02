@@ -552,6 +552,12 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             query, token_k = self.project_qk(projection_input, positions)
         else:
             query, token_k = projected_index_query, projected_index_key
+            if not pcp_active:
+                # Fused projection can retain graph/DP padding even though the
+                # caller supplies a live-row selection buffer. Match the normal
+                # project_qk path's trimmed input contract without a device copy.
+                query = query[:num_tokens]
+                token_k = token_k[:num_tokens]
         self._update_and_compress(
             token_k,
             positions,

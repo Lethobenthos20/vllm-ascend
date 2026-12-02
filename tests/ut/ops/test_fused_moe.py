@@ -34,6 +34,13 @@ from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
     AscendFusedTopKRouter,
 )
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
+from vllm_ascend.ops.fused_moe.shared_experts import (
+    AscendSharedExperts,
+    PreparedSharedExpertExecution,
+    SharedExpertMLPPath,
+    SharedExpertParallelMode,
+    SubmittedSharedExpertGateUp,
+)
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.quant_type import QuantType
@@ -45,13 +52,6 @@ from vllm_ascend.ops.fused_moe import fused_moe as fused_moe_module
 from vllm_ascend.ops.fused_moe import routed_experts as routed_experts_module
 from vllm_ascend.ops.fused_moe import shared_experts as shared_experts_module
 from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
-from vllm_ascend.ops.fused_moe.shared_experts import (
-    AscendSharedExperts,
-    PreparedSharedExpertExecution,
-    SharedExpertMLPPath,
-    SharedExpertParallelMode,
-    SubmittedSharedExpertGateUp,
-)
 
 
 def test_prepared_linear_input_import_does_not_cycle_through_moe():
@@ -3457,9 +3457,10 @@ def test_runner_and_shared_execution_use_one_local_gate_contract(tp_size, mode):
     assert shared_experts_module.shared_expert_gate_add_is_local(mode, tp_size) is expected
 
 
+@pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
 @pytest.mark.parametrize("tp_size", [2, 4])
 @pytest.mark.parametrize("comm", list(MoECommType))
-def test_shared_dp_gate_add_policy_is_static_across_communication_modes(monkeypatch, tp_size, comm):
+def test_shared_dp_gate_add_policy_is_static_across_communication_modes(monkeypatch, tp_size, comm, device):
     runner = AscendMoERunner.__new__(AscendMoERunner)
     nn.Module.__init__(runner)
     runner.ascend_shared_experts = SimpleNamespace(
@@ -3477,7 +3478,8 @@ def test_shared_dp_gate_add_policy_is_static_across_communication_modes(monkeypa
     )
     monkeypatch.setattr(AscendMoERunner, "_megamoe_shared_expert_fused", property(lambda _: False))
     monkeypatch.setattr(fused_moe_module, "_EXTRA_CTX", SimpleNamespace(moe_comm_type=comm))
-    assert runner._shared_gate_add_enabled is True
+    monkeypatch.setattr(fused_moe_module, "get_ascend_device_type", lambda: device)
+    assert runner._shared_gate_add_enabled is (device is AscendDeviceType.A5)
 
 
 @pytest.mark.parametrize("mode", list(shared_experts_module.SharedExpertParallelMode))
@@ -3489,6 +3491,7 @@ def test_shared_dp_shard_contract_rejects_partial_and_weight_sharded_values(mode
 
 @pytest.mark.parametrize("comm", [MoECommType.ALLGATHER, MoECommType.MC2, MoECommType.ALLTOALL, MoECommType.FUSED_MC2])
 def test_shared_dp_gate_add_reduces_partial_routed_once_before_join(monkeypatch, comm):
+    monkeypatch.setattr(fused_moe_module, "get_ascend_device_type", lambda: AscendDeviceType.A5)
     runner = AscendMoERunner.__new__(AscendMoERunner)
     nn.Module.__init__(runner)
     runner.routed_input_transform = runner.routed_output_transform = None

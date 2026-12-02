@@ -58,3 +58,13 @@ partitioning, odd row counts, masked final shards, independent row strides,
 BF16/FP32 and 128/2560/10240 features. CPU runner tests cover every communication
 mode, reduction guard and rejected weight-sharded layouts. Operator timing and
 end-to-end profiling evidence are recorded separately in the experiment report.
+
+
+### A5 rollout boundary
+
+Only A5 enables the new replicated-token-shard runner policy. A2/A3 keep their
+previous runner decision, and the original non-shard kernels and public wrapper
+remain byte-for-byte as before this experiment. Dedicated `_shard_` kernels
+serve the A5 path; they do not alter existing SP/TP1 generated kernels. CPU tests
+cover A2/A3/A5 policy decisions across all communication modes. A5 numerical
+coverage includes FP16, BF16 and FP32; A2/A3 hardware is not claimed as tested.

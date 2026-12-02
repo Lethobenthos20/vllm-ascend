@@ -22,7 +22,7 @@ def test_shared_expert_gate_add(rows, width, dtype):
 @pytest.mark.parametrize(
     "tp_size,rows,width", [(2, 1, 128), (4, 1, 128), (2, 7, 2560), (4, 127, 2560), (2, 128, 2560), (4, 128, 10240)]
 )
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @torch.inference_mode()
 def test_shared_expert_gate_add_shard_before_gather(tp_size, rows, width, dtype):
     local_rows = (rows + tp_size - 1) // tp_size
@@ -39,5 +39,5 @@ def test_shared_expert_gate_add_shard_before_gather(tp_size, rows, width, dtype)
         )
     actual = torch.cat(shards)[:rows]
     expected = torch.sigmoid(gate[:rows]) * shared[:rows] + routed
-    tolerance = 1e-5 if dtype == torch.float32 else 2e-2
+    tolerance = 1e-5 if dtype == torch.float32 else 2e-3 if dtype == torch.float16 else 2e-2
     torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)

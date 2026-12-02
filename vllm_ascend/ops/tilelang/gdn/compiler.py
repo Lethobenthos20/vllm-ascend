@@ -72,7 +72,7 @@ def compile_one(func, name, output, readonly, auto_sync=True, cce_auto_sync=True
     if func.attrs.get("gdn_prefetch_cube_schedule", 0):
         from .lowering import apply_schedule
 
-        code = apply_schedule(code)
+        code = apply_schedule(code, int(func.attrs["gdn_key_pairs"]))
     match = re.search(r'extern "C" void call\((.*?)\)\s*\{', code, re.S)
     if not match:
         raise RuntimeError("unexpected TileLang call ABI")

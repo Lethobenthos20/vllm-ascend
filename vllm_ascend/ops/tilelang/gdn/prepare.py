@@ -403,6 +403,7 @@ def prepare(hk, hv, max_chunks, beta_dtype):
     return (
         main.with_attr("global_symbol", "fused_gdn_prepare")
         .with_attr("gdn_solve16_pair", 12)
+        .with_attr("gdn_key_pairs", hk // 2)
         .with_attr("gdn_prefix3", 1)
         .with_attr("gdn_coef_coef_l1", 1)
         .with_attr("gdn_prefetch_cube_schedule", 1)

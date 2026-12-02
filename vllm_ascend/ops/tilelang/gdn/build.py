@@ -16,6 +16,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--key-heads", type=int, default=8)
     parser.add_argument("--value-heads", type=int, default=24)
+    parser.add_argument("--state-dtype", choices=("float32", "bfloat16"), default="float32")
     parser.add_argument("--without-post-norm", action="store_true")
     args = parser.parse_args()
     if os.environ.get("ASCEND_RT_VISIBLE_DEVICES") != "-1":
@@ -40,7 +41,7 @@ def main():
             func = prepare(args.key_heads, args.value_heads, 256, "bfloat16")
             readonly = {"Q", "K", "V", "G", "B", "MaskStrict", "GateIndex", "BetaIndex", "Desc"}
         else:
-            func = recurrent(args.value_heads, 256, 128, 8192, "float32", True, post_norm=post)
+            func = recurrent(args.value_heads, 256, 128, 8192, args.state_dtype, True, post_norm=post)
             readonly = {"QP", "KP", "U", "W", "GC", "Desc", "Off", "S0", "MaskIncl", "Z", "Weight"}
         entries[name] = compile_one(func, name, root, readonly)
     source = Path(__file__).resolve().parent

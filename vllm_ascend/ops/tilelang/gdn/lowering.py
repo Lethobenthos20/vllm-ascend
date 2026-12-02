@@ -10,7 +10,9 @@ from pathlib import Path
 import regex as re
 
 
-def apply_schedule(code):
+def apply_schedule(code, key_pairs):
+    if key_pairs < 1:
+        raise ValueError(f"key_pairs must be positive, got {key_pairs}")
     first = code.index("if ASCEND_IS_AIC {")
     second = code.index("if ASCEND_IS_AIC {", first + 1)
     opening = code.index("{", second)
@@ -46,6 +48,7 @@ def apply_schedule(code):
     code = code[: opening + 1] + replacement + code[end - 1 :]
     p = code.index('extern "C" __global__')
     helper = Path(__file__).with_name("prepare_schedule.h").read_text()
+    helper = helper.replace("constexpr int kKeyPairs = 4;", f"constexpr int kKeyPairs = {key_pairs};")
     code = code[:p] + helper + "\n" + code[p:]
     # Only the private scope is allowed to own Cube event instructions.
     start = code.index("if ASCEND_IS_AIC {", code.index('extern "C" __global__'))

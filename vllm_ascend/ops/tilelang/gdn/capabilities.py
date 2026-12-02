@@ -56,7 +56,7 @@ def is_supported(q, k, v, g, beta, initial_state, scale, meta, *, is_a3, eager, 
         if tokens and not 0 < span < 2**31:
             return False, "span"
     if (
-        initial_state.dtype != torch.float32
+        initial_state.dtype not in (torch.float32, torch.bfloat16)
         or not initial_state.is_contiguous()
         or tuple(initial_state.shape) != (sequences, value_heads, HEAD_DIM, HEAD_DIM)
     ):

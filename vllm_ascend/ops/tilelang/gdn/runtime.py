@@ -63,6 +63,7 @@ class FusedGDNRuntime:
         for entry in self.entries.values():
             specs.update(entry["buffers"])
             outputs.extend(n for n in entry["outputs"] if n not in outputs)
+        self.state_dtype = getattr(torch, specs["S0"]["dtype"])
         self.entry = {
             "outputs": outputs,
             "buffers": specs,
@@ -81,7 +82,11 @@ class FusedGDNRuntime:
         cu = tuple(int(x) for x in meta.cu_seqlens_host)
         rows, off = cached_descriptors(cu, self.chunk)
         ns, nt, nc = len(cu) - 1, cu[-1], len(rows)
-        if tuple(initial.shape) != (ns, self.value_heads, self.head_dim, self.head_dim) or initial.dtype != torch.float32 or not initial.is_contiguous():
+        if (
+            tuple(initial.shape) != (ns, self.value_heads, self.head_dim, self.head_dim)
+            or initial.dtype != self.state_dtype
+            or not initial.is_contiguous()
+        ):
             raise ValueError("initial state does not match the precompiled head contract")
         if nt == 0:
             return (output.unsqueeze(0) if output is not None else v), initial

@@ -7,6 +7,9 @@ namespace gdn_prefetch {
 using namespace AscendC;
 constexpr FixpipeConfig kND = {CO2Layout::ROW_MAJOR, false};
 constexpr FixpipeConfig kNZ = {CO2Layout::NZ, false};
+// Number of local key-head pairs. This is 4 for the original K8/V24
+// contract and 2 for a PCP2 K4/V12 head shard.
+constexpr int kKeyPairs = 4;
 
 template <HardEvent E>
 __aicore__ inline void fence(event_t e = static_cast<event_t>(6)) {
@@ -205,8 +208,8 @@ __aicore__ inline void cube(int block, int work, int64_t nc, GlobalTensor<bfloat
                             TBuf<TPosition::A1>& l1, TBuf<TPosition::CO1>& lc, TBuf<TPosition::A2>& la,
                             TBuf<TPosition::B2>& lb) {
   int cohort = block + work * 24;
-  int c = cohort / 4;
-  int kh = (cohort % 4) * 2;
+  int c = cohort / kKeyPairs;
+  int kh = (cohort % kKeyPairs) * 2;
   int hb = kh * 3;
   CrossCoreWaitFlag(0);
   auto kl = l1.GetWithOffset<bfloat16_t>(8192, 0);

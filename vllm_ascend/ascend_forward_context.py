@@ -307,13 +307,12 @@ def get_mc2_rank_tokens_capacity(vllm_config, capacity: int) -> int:
     """Resolve a rank-invariant bound for the dispatcher's actual row layout."""
     tp_size = vllm_config.parallel_config.tensor_parallel_size
     if use_cann_megamoe(vllm_config):
-        # PP can disable FlashComm1 even when the upstream SP property is true.
-        # Such forwards may retain all PCP-local rows on every TP rank. Dividing
-        # their capacity by TP underallocates MegaMoe's symmetric buffer.
-        sp_active = get_ascend_config().enable_flashcomm1 and bool(
-            vllm_config.parallel_config.use_sequence_parallel_moe
-        )
-        if not sp_active:
+        # PP/PCP initialization may pass a full local token extent to MegaMoe,
+        # even when the MoE SP configuration property is true. Reserve the
+        # full static bound for PP; do not infer its layout from FlashComm's
+        # requested switch or change the model's SP behavior here.
+        parallel = vllm_config.parallel_config
+        if parallel.pipeline_parallel_size > 1 or not parallel.use_sequence_parallel_moe:
             return min(capacity, _MEGA_MOE_TOKENS_PER_RANK_LIMIT)
     return capacity // tp_size
 

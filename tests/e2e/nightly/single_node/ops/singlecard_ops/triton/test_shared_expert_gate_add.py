@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -91,3 +93,28 @@ def test_shard_sigmoid_all_finite_bf16_values():
     routed = torch.zeros_like(gate)
     actual = shared_expert_gate_add_shard(shared, gate, routed, 0)
     torch.testing.assert_close(actual, torch.sigmoid(gate), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("rows", [1, 7, 16, 26, 32])
+@pytest.mark.parametrize("local_mode", ["SEQUENCE_PARALLEL_SEDP", "TENSOR_PARALLEL"])
+@torch.inference_mode()
+def test_a5_model_local_gate_preserves_bf16_rounding(rows, local_mode):
+    from vllm_ascend.device.device_config import get_ascend_device_type
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts, SharedExpertParallelMode
+
+    if get_ascend_device_type() is not AscendDeviceType.A5:
+        pytest.skip("A5-specific model dispatch regression")
+    torch.manual_seed(1021)
+    shared = torch.randn(rows, 2560, device="npu", dtype=torch.bfloat16)
+    routed = torch.randn_like(shared)
+    gate = torch.ones(rows, 1, device="npu", dtype=torch.bfloat16)
+    shared[:, 0] = 0.5546875
+    routed[:, 0] = -0.234375
+    expert = AscendSharedExperts.__new__(AscendSharedExperts)
+    expert.layer = SimpleNamespace(expert_gate=lambda hidden: (gate, None))
+    expert.parallel_mode = lambda: getattr(SharedExpertParallelMode, local_mode)
+    ready = torch.npu.current_stream().record_event()
+    actual = expert._apply_output_gate(shared, shared, (routed, ready))
+    expected = torch.sigmoid(gate) * shared + routed
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

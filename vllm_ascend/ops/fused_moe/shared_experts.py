@@ -34,6 +34,8 @@ from vllm.model_executor.layers.activation import (
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEMethodBase
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_shared_expert_tp_group
 from vllm_ascend.lora.fused_moe import has_lora
@@ -837,6 +839,13 @@ class AscendSharedExperts:
 
                     row_offset = self.moe_config.tp_group.rank_in_group * shared_out.shape[0]
                     return shared_expert_gate_add_shard(shared_out, gate_out, routed_tensor, row_offset)
+                if get_ascend_device_type() is AscendDeviceType.A5:
+                    from vllm_ascend.ops.triton.qwen4_exp.moe_gate_add import shared_expert_gate_add_shard
+
+                    # The local/SP tensor is already complete. Use the vector
+                    # gate implementation to retain BF16 intermediate rounding
+                    # for short Prefill tails and small Decode/MTP batches.
+                    return shared_expert_gate_add_shard(shared_out, gate_out, routed_tensor, 0)
                 return shared_expert_gate_add(shared_out, gate_out, routed_tensor)
             shared_out = F.sigmoid(gate_out) * shared_out
         return shared_out

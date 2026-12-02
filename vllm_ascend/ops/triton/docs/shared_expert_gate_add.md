@@ -51,7 +51,8 @@ first routed tensor read.
 
 `routed_rows` and `routed_row_offset` are runtime scalar arguments marked
 `do_not_specialize`; they do not introduce a new Triton variant per batch or TP
-rank. The existing row/feature tile selection and dtype specializations remain.
+rank. The A5 matrix kernel uses 8-row/512-feature tiles for every shard size, including
+short tails. Rows, width, strides and dtype still specialize at JIT/capture time.
 
 Tests: `test_shared_expert_gate_add_shard_before_gather` covers TP2/TP4 token
 partitioning, odd row counts, masked final shards, independent row strides,
@@ -65,6 +66,23 @@ end-to-end profiling evidence are recorded separately in the experiment report.
 Only A5 enables the new replicated-token-shard runner policy. A2/A3 keep their
 previous runner decision, and the original non-shard kernels and public wrapper
 remain byte-for-byte as before this experiment. Dedicated `_shard_` kernels
-serve the A5 path; they do not alter existing SP/TP1 generated kernels. CPU tests
+serve the A5 path. The original non-shard implementations remain unchanged, but
+A5 local/SP/TP1 model calls now use the matrix implementation with row offset zero
+to preserve intermediate rounding. A2/A3 retain their original model dispatch. CPU tests
 cover A2/A3/A5 policy decisions across all communication modes. A5 numerical
 coverage includes FP16, BF16 and FP32; A2/A3 hardware is not claimed as tested.
+
+
+### Small-row intermediate-rounding regression
+
+On the tested A5 Triton/CANN combination, scalar-gate arithmetic did not preserve
+BF16 intermediate rounding despite explicit dtype casts and disabled FP contraction.
+For `shared=0.5546875`, `gate=1`, `routed=-0.234375`, the scalar kernel returned
+`0.171875` instead of the materialized eager result `0.169921875`. The vector-valued
+matrix path matches this reference. The model selects it for A5 token shards and
+local/SP outputs; A2/A3 dispatch is unchanged.
+
+Regression tests require exact BF16 results at short-row boundaries and graph
+replay, and compare all 65280 finite BF16 sigmoid inputs with the native operation.
+The direct model-caller tests cover both local/SP and TP1 layouts. These targeted
+tests complement the full model GPQA comparison; they do not replace it.

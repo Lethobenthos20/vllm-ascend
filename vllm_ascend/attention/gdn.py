@@ -1160,7 +1160,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     )
                 if fused_result is not None:
                     core_attn_out_non_spec, last_recurrent_state, norm_fused = fused_result
-                    direct_output = True
+                    # A core-only artifact returns recurrent rows and must still
+                    # use the common gated RMSNorm path below.  Only an artifact
+                    # that wrote the post-norm result can bypass that path.
+                    direct_output = norm_fused
                 else:
                     (core_attn_out_non_spec, last_recurrent_state) = DeviceOperator.fla_gdn_prefill(
                         q=query_non_spec,

@@ -398,6 +398,14 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         )
 
     @property
+    def _shared_gate_add_returns_reduced_output(self) -> bool:
+        """The opaque shard fusion already joined a complete routed result."""
+        return (
+            self._shared_gate_add_enabled
+            and self._get_shared_expert_parallel_mode() is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
+        )
+
+    @property
     def _fused_output_is_reduced(self) -> bool:
         # For MC2/ALLTOALL/FUSED_MC2 comm types, finalize() already includes
         # TP all-reduce for the routed output, and AscendSharedExperts.forward

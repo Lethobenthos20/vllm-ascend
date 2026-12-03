@@ -468,7 +468,7 @@ def _validate_combine_final_inputs(
     block_output: torch.Tensor,
     injection: torch.Tensor | None,
     hc_count: int,
-) -> tuple[int, int]:
+) -> tuple[int, int, int]:
     hc_count = int(hc_count)
     if residual.ndim != 2:
         raise ValueError("residual must be [rows, HC * hidden_size]")
@@ -477,8 +477,11 @@ def _validate_combine_final_inputs(
     if hc_count <= 0 or dim % hc_count:
         raise ValueError("HC residual width must be divisible by a positive channel count")
     group_dim = dim // hc_count
-    if block_output.shape != (rows, group_dim):
-        raise ValueError(f"block output must have shape {(rows, group_dim)}")
+    if block_output.ndim != 2 or block_output.shape[1] != group_dim or block_output.shape[0] > rows:
+        raise ValueError(
+            "block output must be [block_rows, hidden_size] with "
+            f"block_rows <= {rows} and hidden_size == {group_dim}, got {tuple(block_output.shape)}"
+        )
     if residual.stride(1) != 1 or block_output.stride(1) != 1:
         raise ValueError("HC combine requires unit inner strides")
     if injection is not None:
@@ -486,7 +489,7 @@ def _validate_combine_final_inputs(
             raise ValueError(f"final injection must have shape {(rows, hc_count)}")
         if injection.stride(1) != 1:
             raise ValueError("HC combine requires unit inner strides")
-    return rows, group_dim
+    return rows, group_dim, int(block_output.shape[0])
 
 
 @triton.jit
@@ -499,6 +502,7 @@ def _hc_combine_final_kernel(
     stride_block_row,
     stride_injection_row,
     stride_output_row,
+    block_rows,
     GROUP_DIM: tl.constexpr,
     HC_COUNT: tl.constexpr,
     HAS_INJECTION: tl.constexpr,
@@ -517,7 +521,7 @@ def _hc_combine_final_kernel(
     ).to(tl.float32)
     block_output = tl.load(
         block_output_ptr + row * stride_block_row + inner_offsets,
-        mask=mask,
+        mask=mask & (row < block_rows),
         other=0.0,
     ).to(tl.float32)
     if HAS_INJECTION:
@@ -608,10 +612,10 @@ def _hc_combine_final_rowpair(
     if block_output.device != residual.device or (injection is not None and injection.device != residual.device):
         raise ValueError("HC combine inputs must be on the same NPU device")
     hc_count = int(hc_count)
-    rows, group_dim = _validate_combine_final_inputs(residual, block_output, injection, hc_count)
+    rows, group_dim, block_rows = _validate_combine_final_inputs(residual, block_output, injection, hc_count)
     if group_dim == 0:
         return residual.new_empty(residual.shape)
-    if hc_count > 8 or group_dim > 4096:
+    if block_rows != rows or hc_count > 8 or group_dim > 4096:
         return _hc_combine_final(residual, block_output, injection, hc_count)
     output = residual.new_empty(residual.shape)
     if rows:
@@ -646,11 +650,12 @@ def _hc_combine_final(
     hc_count = int(hc_count)
     if block_output.device != residual.device or (injection is not None and injection.device != residual.device):
         raise ValueError("HC combine inputs must be on the same NPU device")
-    rows, group_dim = _validate_combine_final_inputs(residual, block_output, injection, hc_count)
+    rows, group_dim, block_rows = _validate_combine_final_inputs(residual, block_output, injection, hc_count)
     if (
         get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_TEXTGR_DECOMPOSED_NZ)
         and rows >= 16
         and rows % 2 == 0
+        and block_rows == rows
         and hc_count <= 8
         and group_dim <= 4096
         and residual.is_contiguous()
@@ -669,6 +674,7 @@ def _hc_combine_final(
             block_output.stride(0),
             0 if injection is None else injection.stride(0),
             output.stride(0),
+            block_rows,
             GROUP_DIM=group_dim,
             HC_COUNT=hc_count,
             HAS_INJECTION=injection is not None,

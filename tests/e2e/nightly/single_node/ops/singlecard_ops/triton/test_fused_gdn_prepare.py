@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare
+from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
 
 
 @pytest.mark.parametrize("num_tokens", [0, 1, 4, 16, 31, 32, 33, 128, 307, 3584])

@@ -11,7 +11,7 @@
   2. The grid assigns programs to token rows, HC streams, and hidden-dimension tiles of 1024 elements.
   3. Each program loads residual and block values, promotes them to FP32, optionally multiplies the block by its final stream weight, adds the residual, and stores in the residual dtype.
   4. Empty row batches return the empty output without launching a kernel. CPU callers use the Torch reference fallback; the NPU path uses the registered `PrivateUse1` custom op.
-- **Supported modes**: Atlas A3 is validated by this PR's operator tests and performance runs. Atlas A2, A5, and 950PR/950DT have not been independently validated for this Qwen4Exp path.
+- **Supported modes**: Atlas A3 and A5 are validated by operator tests and integrated Qwen4Exp runs. Atlas A2 and 950PR/950DT have not been independently validated for this path.
 
 
 ### Row-pair and fused-norm variants

@@ -371,9 +371,7 @@ def test_fused_prepare_zeros_gate_without_runtime_metadata(monkeypatch) -> None:
     ("hotpath", "skip_topk", "row_map_enabled"),
     [(False, False, False), (True, False, True), (True, True, False)],
 )
-def test_pcp_indexer_compresses_complete_groups_across_ranks(
-    monkeypatch, hotpath, skip_topk, row_map_enabled
-) -> None:
+def test_pcp_indexer_compresses_complete_groups_across_ranks(monkeypatch, hotpath, skip_topk, row_map_enabled) -> None:
     indexer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
     torch.nn.Module.__init__(indexer)
     indexer.compress_ratio = 4
@@ -419,7 +417,9 @@ def test_pcp_indexer_compresses_complete_groups_across_ranks(
     if row_map_enabled:
         torch.testing.assert_close(compression_args[0], gathered)
         torch.testing.assert_close(compression_kwargs["source_row_map"], context.hidden_restore_idx[:4])
-        torch.testing.assert_close(compression_args[0].index_select(0, compression_kwargs["source_row_map"]), global_keys)
+        torch.testing.assert_close(
+            compression_args[0].index_select(0, compression_kwargs["source_row_map"]), global_keys
+        )
     else:
         torch.testing.assert_close(compression_args[0], global_keys)
         assert compression_kwargs == {}
@@ -447,9 +447,7 @@ def test_pcp_indexer_row_map_keeps_raw_key_and_position_slots_logical(monkeypatc
     local_keys = torch.tensor([10, 13, 10]).view(3, 1, 1)
     local_positions = torch.tensor([[0, 3, 0], [10, 13, 10], [20, 23, 20]])
     gathered_keys = torch.tensor([10, 13, 10, 11, 12, 10]).view(6, 1, 1)
-    gathered_positions = torch.tensor(
-        [[0, 10, 20], [3, 13, 23], [0, 10, 20], [1, 11, 21], [2, 12, 22], [0, 10, 20]]
-    )
+    gathered_positions = torch.tensor([[0, 10, 20], [3, 13, 23], [0, 10, 20], [1, 11, 21], [2, 12, 22], [0, 10, 20]])
     row_map = torch.tensor([0, 3, 4, 1, 0, 0], dtype=torch.int64)
     context = SimpleNamespace(local_num_tokens=3, hidden_restore_idx=row_map)
     raw_write = SimpleNamespace(
@@ -918,3 +916,41 @@ def test_main_fused_norm_rope_requires_contiguous_qkv(layout) -> None:
 
     eligible = qsa.AscendQwen4ExpQSAAttention._main_fused_norm_rope_eligible(layer, qkv, torch.arange(2))
     assert eligible == (layout == "contiguous")
+
+
+@pytest.mark.parametrize("live,padded", [(3, 4), (31, 32), (125, 128)])
+@pytest.mark.parametrize("pcp_active", [False, True])
+def test_indexer_preprojected_rows_match_live_selection_capacity(live, padded, pcp_active):
+    indexer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
+    torch.nn.Module.__init__(indexer)
+    raw = SimpleNamespace(num_actual_tokens=live)
+    if pcp_active:
+        raw.pcp_context = object()
+    compressed = SimpleNamespace()
+    indexer._metadata = Mock(return_value=(raw, compressed))
+    indexer.skip_topk = False
+    indexer.project_qk = Mock(side_effect=AssertionError("Must reuse fused projection"))
+    indexer._update_and_compress = Mock()
+    output = torch.empty(live, 515, dtype=torch.int32)
+    indexer._select = Mock(return_value=output)
+    query = torch.randn(padded, 4, 128)
+    key = torch.randn(padded, 1, 128)
+    positions = torch.arange(padded).repeat(3, 1)
+
+    selected, prepared = indexer.forward(
+        torch.empty(padded, 2560),
+        positions,
+        output,
+        attn=object(),
+        projected_index_query=query,
+        projected_index_key=key,
+    )
+
+    assert selected is output and prepared is None
+    selected_query = indexer._select.call_args.args[0]
+    stored_key, stored_positions = indexer._update_and_compress.call_args.args[:2]
+    torch.testing.assert_close(selected_query, query[:live])
+    torch.testing.assert_close(stored_key, key if pcp_active else key[:live])
+    torch.testing.assert_close(stored_positions, positions if pcp_active else positions[:, :live])
+    assert selected_query.data_ptr() == query.data_ptr()
+    assert stored_key.data_ptr() == key.data_ptr()

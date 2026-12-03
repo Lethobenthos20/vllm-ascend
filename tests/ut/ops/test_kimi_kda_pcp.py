@@ -20,9 +20,14 @@ from vllm_ascend.ops.kimi_kda import AscendKimiK3DeltaAttention, KimiKDAHostMeta
 
 @contextmanager
 def parallel_groups(tp, pcp):
+    combined = SimpleNamespace(
+        world_size=tp.world_size * pcp.world_size,
+        rank_in_group=tp.rank_in_group * pcp.world_size + pcp.rank_in_group,
+    )
     with (
         patch.object(head_parallel, "get_tp_group", return_value=tp),
         patch.object(head_parallel, "get_pcp_group", return_value=pcp),
+        patch.object(head_parallel, "get_head_parallel_group", return_value=combined),
         patch("vllm.model_executor.parameter.get_tensor_model_parallel_rank", return_value=tp.rank_in_group),
         patch("vllm.model_executor.parameter.get_tensor_model_parallel_world_size", return_value=tp.world_size),
     ):
@@ -235,6 +240,14 @@ def test_pcp_causal_order_decode_sharding_and_padding(rank_inputs, restore, loca
         with (
             patch.object(recurrent_pcp, "get_pcp_group", return_value=group),
             patch.object(recurrent_pcp, "get_forward_context", return_value=forward),
+            # This CPU test checks metadata ordering, not Triton execution.
+            patch.object(
+                recurrent_pcp,
+                "pcp_index_mask",
+                side_effect=lambda values, indices, valid: torch.where(
+                    valid[:, None], values.index_select(0, indices), 0
+                ),
+            ),
         ):
             restored = recurrent_pcp.pcp_gather_tokens(gathered[:count], 2, "kda")
             torch.testing.assert_close(restored[: len(restore), 0], torch.arange(len(restore)).float())
@@ -346,6 +359,7 @@ def test_capture_capacity_counts_global_kda_tokens_without_changing_runner():
     with (
         patch.object(AscendGDNHostMetadataBuilder, "__init__", init_metadata),
         patch.object(recurrent_pcp, "get_pcp_group", return_value=SimpleNamespace(rank_in_group=0)),
+        patch.object(recurrent_pcp, "get_tp_group", return_value=SimpleNamespace(world_size=1)),
     ):
         builder = KimiKDAHostMetadataBuilder(None, [], config, torch.device("cpu"))
     assert builder.decode_cudagraph_max_bs == 8

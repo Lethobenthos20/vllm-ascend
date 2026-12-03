@@ -57,10 +57,21 @@ from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify
+from vllm_ascend.ops.triton.layernorm_gated import gdn_layer_norm_scatter_npu
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
+from vllm_ascend.utils import npu_stream_switch
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
+_GDN_BA_STREAM: torch.npu.Stream | None = None
+
+
+def _gdn_ba_stream() -> torch.npu.Stream:
+    """Share one persistent auxiliary projection stream across GDN layers."""
+    global _GDN_BA_STREAM
+    if _GDN_BA_STREAM is None:
+        _GDN_BA_STREAM = torch_npu.npu.Stream()
+    return _GDN_BA_STREAM
 
 
 @lru_cache(maxsize=1)
@@ -561,10 +572,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         3. Output projection
         """
         pcp_group = getattr(self.out_proj, "pcp_group", None)
+        metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
         if pcp_group is not None:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
         num_tokens = hidden_states.size(0)
         core_attn_out = None
+        input_is_scatter_ordered = False
         packed_qkvz = None
         packed_ba = None
         if hasattr(self, "in_proj_qkv"):
@@ -577,8 +590,23 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             a = a.contiguous()
         else:
             if not self.gqa_interleaved_layout:
-                packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
-                packed_ba, _ = self.in_proj_ba(hidden_states)
+                if torch.compiler.is_compiling():
+                    # Stream/event lifetime operations are eager-only and cannot
+                    # be represented in the FX graph used for ACLGraph capture.
+                    packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+                    packed_ba, _ = self.in_proj_ba(hidden_states)
+                else:
+                    main_stream = torch.npu.current_stream()
+                    ba_stream = _gdn_ba_stream()
+                    hidden_ready = main_stream.record_event()
+                    hidden_states.record_stream(ba_stream)
+                    with npu_stream_switch(ba_stream):
+                        ba_stream.wait_event(hidden_ready)
+                        packed_ba, _ = self.in_proj_ba(hidden_states)
+                        ba_ready = ba_stream.record_event()
+                    packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+                    packed_ba.record_stream(main_stream)
+                    main_stream.wait_event(ba_ready)
                 num_tokens = packed_qkvz.size(0)
             else:
                 projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
@@ -607,13 +635,41 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 dtype=hidden_states.dtype,
                 device=hidden_states.device,
             )
-            torch.ops.vllm.qwen_gdn_packed_attention_core_norm_with_output(
-                packed_qkvz,
-                packed_ba,
-                core_attn_out,
-                self.prefix,
-                False,
+            use_norm_scatter = (
+                pcp_group is not None
+                and metadata is not None
+                and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
             )
+            if use_norm_scatter:
+                scattered_core_attn_out = torch.empty(
+                    (
+                        metadata.pcp_scatter_idx.numel(),
+                        self.num_v_heads // self.tp_size,
+                        self.head_v_dim,
+                    ),
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
+                torch.ops.vllm.qwen_gdn_packed_attention_core_norm_scatter_with_output(
+                    packed_qkvz,
+                    packed_ba,
+                    core_attn_out,
+                    scattered_core_attn_out,
+                    metadata.pcp_scatter_idx,
+                    metadata.pcp_scatter_mask,
+                    self.prefix,
+                    False,
+                )
+                core_attn_out = scattered_core_attn_out
+                input_is_scatter_ordered = True
+            else:
+                torch.ops.vllm.qwen_gdn_packed_attention_core_norm_with_output(
+                    packed_qkvz,
+                    packed_ba,
+                    core_attn_out,
+                    self.prefix,
+                    False,
+                )
         else:
             core_attn_out = torch.zeros(
                 (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
@@ -634,14 +690,28 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # Part 3: Output Projection
         # ============================================================
         core_attn_out = core_attn_out.reshape(
-            num_tokens,
+            core_attn_out.shape[0],
             self.num_v_heads // self.tp_size,
             self.head_v_dim,
         )
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
-        out, _ = self.out_proj(core_attn_out)
-        if pcp_group is not None:
-            out = torch.ops.vllm.pcp_scatter_tokens(out, pcp_group.world_size, self.prefix)
+        use_combined_scatter = (
+            pcp_group is not None
+            and metadata is not None
+            and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
+        )
+        if input_is_scatter_ordered:
+            out, _ = self.out_proj(core_attn_out, input_is_scatter_ordered=True)
+        elif use_combined_scatter:
+            out, _ = self.out_proj(
+                core_attn_out,
+                scatter_idx=metadata.pcp_scatter_idx,
+                scatter_mask=metadata.pcp_scatter_mask,
+            )
+        else:
+            out, _ = self.out_proj(core_attn_out)
+            if pcp_group is not None:
+                out = torch.ops.vllm.pcp_scatter_tokens(out, pcp_group.world_size, self.prefix)
         if output is not None:
             output[: out.shape[0]] = out
         return out
@@ -653,6 +723,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         a: torch.Tensor,
         core_attn_out: torch.Tensor,
         z: torch.Tensor | None = None,
+        norm_scatter_out: torch.Tensor | None = None,
+        norm_scatter_idx: torch.Tensor | None = None,
+        norm_scatter_mask: torch.Tensor | None = None,
     ):
         """
         Core attention computation (called by custom op).
@@ -1090,14 +1163,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 a_non_spec = a_non_spec[num_decode_tokens:]
                 b_non_spec = b_non_spec[num_decode_tokens:]
 
-            if fuse_recurrent:
-                g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
-                    self.A_log,
-                    a_non_spec.contiguous(),
-                    b_non_spec.contiguous(),
-                    self.dt_bias,
-                )
-
             # Both fused prefill kernels (torch_npu.npu_chunk_gated_delta_rule and
             # fla_npu's chunk_gated_delta_rule_fwd) only support bfloat16 inputs.
             # Gate on the model dtype so fp16 models (e.g. ColQwen3.5) fall back
@@ -1114,21 +1179,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 HardwareCapability.FLA_GDN_PREFILL
             )
             fla_gdn_prefill_op = _get_fla_gdn_prefill_op() if use_fla_gdn_prefill else None
-            use_chunk32_head_major = (
-                fla_gdn_prefill_op is not None
-                and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
-                # The ACLNN ABI has no layout attribute for g/beta. Prefer the
-                # legacy BTH interpretation when T == H because shape alone
-                # cannot distinguish BTH from BHT.
-                and a_non_spec.shape[0] != a_non_spec.shape[1]
+            use_chunk32 = fla_gdn_prefill_op is not None and get_current_hardware_profile().supports(
+                HardwareCapability.FLA_GDN_PREFILL_CHUNK32
             )
             g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
                 self.A_log,
                 a_non_spec.contiguous(),
                 b_non_spec.contiguous(),
                 self.dt_bias,
-                output_head_major=use_chunk32_head_major,
-                output_raw_beta=use_chunk32_head_major,
+                # Official FLA accepts BTH gates even with BNSD Q/K/V.
+                # Chunk32 applies sigmoid internally, independently of layout.
+                output_head_major=False,
+                output_raw_beta=use_chunk32,
             )
             # The built-in fused operator is NPU-only. Keep CPU/unit-test
             # dispatch on the Triton-compatible path even when its availability
@@ -1161,24 +1223,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     prefill_state_indices,
                     prefill_has_initial_state,
                 )
-                beta_fla = beta_non_spec
-                if (
-                    get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
-                    and not use_chunk32_head_major
-                ):
-                    # Ambiguous square shapes retain the legacy BTH/raw-beta
-                    # route. The chunk32 kernel applies sigmoid internally.
-                    beta_fla = b.unsqueeze(0)
-                    if has_spec_decode:
-                        beta_fla = beta_fla.index_select(1, non_spec_token_indx)
-                    if split_non_spec:
-                        beta_fla = beta_fla[:, num_decode_tokens:]
                 (core_attn_out_non_spec, last_recurrent_state) = DeviceOperator.fla_gdn_prefill(
                     q=query_non_spec,
                     k=key_non_spec,
                     v=value_non_spec,
                     g=g_non_spec,
-                    beta=beta_fla,
+                    beta=beta_non_spec,
                     initial_state=initial_state,
                     scale=key_non_spec.shape[-1] ** -0.5,
                     prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
@@ -1293,6 +1343,19 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             recurrent_out = core_attn_out_non_spec.squeeze(0)
         if z is None:
             core_attn_out[:num_actual_tokens] = recurrent_out
+        elif norm_scatter_out is not None:
+            if norm_scatter_idx is None or norm_scatter_mask is None:
+                raise ValueError("GDN norm-scatter output requires scatter indices and validity")
+            gdn_layer_norm_scatter_npu(
+                recurrent_out,
+                z[:num_actual_tokens],
+                self.norm.weight.contiguous(),
+                self.norm.eps,
+                norm_scatter_idx,
+                norm_scatter_mask,
+                activation=self.norm.activation,
+                out=norm_scatter_out,
+            )
         else:
             # Write the final gated RMSNorm result directly into the stable
             # graph output. This removes the recurrent-output materialization
@@ -1324,6 +1387,51 @@ def qwen_gdn_attention_core_norm_with_output_fake(
     a: torch.Tensor,
     z: torch.Tensor,
     core_attn_out: torch.Tensor,
+    layer_name: str,
+    is_prefill: bool,
+) -> None:
+    return None
+
+
+def qwen_gdn_packed_attention_core_norm_scatter_with_output(
+    mixed_qkvz: torch.Tensor,
+    mixed_ba: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    norm_scatter_out: torch.Tensor,
+    scatter_idx: torch.Tensor,
+    scatter_mask: torch.Tensor,
+    layer_name: str,
+    is_prefill: bool,
+) -> None:
+    layer = get_forward_context().no_compile_layers[layer_name]
+    qkv_width = (layer.key_dim * 2 + layer.value_dim) // layer.tp_size
+    mixed_qkv, z, b, a, _ = fused_gdn_prepare(
+        mixed_qkvz,
+        mixed_ba,
+        qkv_width,
+        layer.num_v_heads // layer.tp_size,
+        layer.head_v_dim,
+        core_attn_out=core_attn_out,
+    )
+    layer._forward_core(
+        mixed_qkv,
+        b,
+        a,
+        core_attn_out,
+        z=z,
+        norm_scatter_out=norm_scatter_out,
+        norm_scatter_idx=scatter_idx,
+        norm_scatter_mask=scatter_mask,
+    )
+
+
+def qwen_gdn_packed_attention_core_norm_scatter_with_output_fake(
+    mixed_qkvz: torch.Tensor,
+    mixed_ba: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    norm_scatter_out: torch.Tensor,
+    scatter_idx: torch.Tensor,
+    scatter_mask: torch.Tensor,
     layer_name: str,
     is_prefill: bool,
 ) -> None:
@@ -1365,6 +1473,14 @@ direct_register_custom_op(
     op_func=qwen_gdn_attention_core_norm_with_output,
     fake_impl=qwen_gdn_attention_core_norm_with_output_fake,
     mutates_args=["core_attn_out"],
+    dispatch_key="PrivateUse1",
+)
+
+direct_register_custom_op(
+    op_name="qwen_gdn_packed_attention_core_norm_scatter_with_output",
+    op_func=qwen_gdn_packed_attention_core_norm_scatter_with_output,
+    fake_impl=qwen_gdn_packed_attention_core_norm_scatter_with_output_fake,
+    mutates_args=["core_attn_out", "norm_scatter_out"],
     dispatch_key="PrivateUse1",
 )
 

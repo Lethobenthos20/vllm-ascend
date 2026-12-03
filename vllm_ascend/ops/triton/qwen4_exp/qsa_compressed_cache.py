@@ -5,6 +5,10 @@
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+_PACKED_KEY_WORDS = 64
+_PACKED_POSITION_WIDTH = 3
+_PACKED_PAYLOAD_WIDTH = _PACKED_KEY_WORDS + _PACKED_POSITION_WIDTH
+
 
 @triton.jit
 def _load_segments(row, stride):
@@ -36,6 +40,7 @@ def _compress_qsa_groups_norm_mrope_store_segments_kernel(
     query_start_loc_ptr,
     logical_positions_ptr,
     compressed_slots_ptr,
+    source_row_map_ptr,
     stride_raw_row,
     stride_raw_dim,
     stride_raw_positions_row,
@@ -48,10 +53,13 @@ def _compress_qsa_groups_norm_mrope_store_segments_kernel(
     stride_rope_dim,
     stride_compressor_state_table_req,
     num_rows,
+    num_source_rows,
     num_compressor_state_blocks,
     num_requests,
     COMPRESSOR_STATE_SIZE: tl.constexpr,
     LOAD_ROPE_POSITIONS: tl.constexpr,
+    USE_SOURCE_ROW_MAP: tl.constexpr,
+    RAW_POSITION_OFFSET: tl.constexpr,
     norm_weight_ptr,
     rotary_cache_ptr,
     compressed_cache_ptr,
@@ -97,10 +105,15 @@ def _compress_qsa_groups_norm_mrope_store_segments_kernel(
                 raw_row = query_start + position - chunk_start
                 if position >= chunk_start:
                     if (raw_row >= query_start) & (raw_row < query_end) & (raw_row < num_rows):
-                        a, b, c = _load_segments(raw_keys_ptr + raw_row.to(tl.int64) * stride_raw_row, stride_raw_dim)
-                        accumulator_lo += a
-                        accumulator_hi += b
-                        accumulator_tail += c
+                        source_row = raw_row
+                        if USE_SOURCE_ROW_MAP:
+                            source_row = tl.load(source_row_map_ptr + raw_row)
+                        if (source_row >= 0) & (source_row < num_source_rows):
+                            source_base = raw_keys_ptr + source_row.to(tl.int64) * stride_raw_row
+                            a, b, c = _load_segments(source_base, stride_raw_dim)
+                            accumulator_lo += a
+                            accumulator_hi += b
+                            accumulator_tail += c
                 elif state_valid:
                     state_row = (
                         compressor_state_cache_ptr
@@ -130,10 +143,18 @@ def _compress_qsa_groups_norm_mrope_store_segments_kernel(
                 if first >= chunk_start:
                     raw_row = query_start + first - chunk_start
                     if (raw_row >= query_start) & (raw_row < query_end) & (raw_row < num_rows):
-                        pos_base = raw_positions_ptr + raw_row.to(tl.int64) * stride_raw_positions_row
-                        pos_0 = tl.load(pos_base).to(tl.int64)
-                        pos_1 = tl.load(pos_base + stride_raw_positions_dim).to(tl.int64)
-                        pos_2 = tl.load(pos_base + 2 * stride_raw_positions_dim).to(tl.int64)
+                        source_row = raw_row
+                        if USE_SOURCE_ROW_MAP:
+                            source_row = tl.load(source_row_map_ptr + raw_row)
+                        if (source_row >= 0) & (source_row < num_source_rows):
+                            pos_base = (
+                                raw_positions_ptr
+                                + source_row.to(tl.int64) * stride_raw_positions_row
+                                + RAW_POSITION_OFFSET * stride_raw_positions_dim
+                            )
+                            pos_0 = tl.load(pos_base).to(tl.int64)
+                            pos_1 = tl.load(pos_base + stride_raw_positions_dim).to(tl.int64)
+                            pos_2 = tl.load(pos_base + 2 * stride_raw_positions_dim).to(tl.int64)
                 elif state_valid:
                     pos_base = (
                         rope_cache_ptr
@@ -190,11 +211,27 @@ def try_qsa_compress_groups_norm_rope_store(
     rotary_cache: torch.Tensor,
     compressed_cache: torch.Tensor,
     norm_eps: float,
+    source_row_map: torch.Tensor | None = None,
+    packed_payload: torch.Tensor | None = None,
 ) -> bool:
     """Launch the fused BF16 ratio-four layout, returning False for fallback."""
     rows = token_to_req.numel()
     if not HAS_TRITON or raw_keys.device.type != "npu" or compress_ratio != 4 or not rows:
         return False
+
+    position_offset = 0
+    if packed_payload is not None:
+        if (
+            packed_payload.ndim != 2
+            or packed_payload.shape[1] != _PACKED_PAYLOAD_WIDTH
+            or packed_payload.dtype != torch.int32
+            or packed_payload.device != raw_keys.device
+            or packed_payload.stride(1) != 1
+        ):
+            return False
+        raw_keys = packed_payload.view(torch.bfloat16).reshape(packed_payload.shape[0], 1, -1)
+        raw_positions = packed_payload
+        position_offset = _PACKED_KEY_WORDS
 
     for tensor in (raw_keys, compressor_state_cache, compressed_cache, norm_weight, rotary_cache):
         if (
@@ -204,7 +241,27 @@ def try_qsa_compress_groups_norm_rope_store(
             or tensor.stride(-1) != 1
         ):
             return False
-    if raw_keys.shape != (rows, 1, 128) or raw_positions.shape != (rows, 1, 3) or norm_weight.shape != (128,):
+    key_storage_width = 2 * _PACKED_PAYLOAD_WIDTH if packed_payload is not None else 128
+    if raw_keys.ndim != 3 or raw_keys.shape[1:] != (1, key_storage_width):
+        return False
+    source_rows = raw_keys.shape[0]
+    if source_row_map is None:
+        if source_rows != rows:
+            return False
+    elif (
+        source_row_map.shape != (rows,)
+        or source_row_map.dtype != torch.int64
+        or source_row_map.device != raw_keys.device
+        or not source_row_map.is_contiguous()
+        or (rows and not source_rows)
+    ):
+        return False
+    position_rows = source_rows if source_row_map is not None and rope_cache is not None else rows
+    if packed_payload is None:
+        positions_valid = raw_positions.shape == (position_rows, 1, 3)
+    else:
+        positions_valid = raw_positions.shape == (position_rows, _PACKED_PAYLOAD_WIDTH)
+    if not positions_valid or norm_weight.shape != (128,):
         return False
     if rotary_cache.ndim != 2 or rotary_cache.shape[1] != 64 or not rotary_cache.shape[0]:
         return False
@@ -241,7 +298,7 @@ def try_qsa_compress_groups_norm_rope_store(
     load_rope_positions = rope_cache is not None
     if rope_cache is not None:
         if (
-            raw_positions.dtype != torch.int64
+            (packed_payload is None and raw_positions.dtype != torch.int64)
             or raw_positions.device != raw_keys.device
             or rope_cache.shape != (*compressor_state_cache.shape[:3], 3)
             or rope_cache.dtype != torch.int64
@@ -251,6 +308,8 @@ def try_qsa_compress_groups_norm_rope_store(
     else:
         rope_cache = compressor_state_cache
 
+    source_row_map_arg = token_to_req if source_row_map is None else source_row_map
+    raw_position_dim_stride = raw_positions.stride(1) if packed_payload is not None else raw_positions.stride(2)
     _compress_qsa_groups_norm_mrope_store_segments_kernel[(rows,)](
         raw_keys,
         raw_positions,
@@ -261,10 +320,11 @@ def try_qsa_compress_groups_norm_rope_store(
         query_start_loc,
         logical_positions,
         compressed_slots,
+        source_row_map_arg,
         raw_keys.stride(0),
         raw_keys.stride(2),
         raw_positions.stride(0),
-        raw_positions.stride(2),
+        raw_position_dim_stride,
         compressor_state_cache.stride(0),
         compressor_state_cache.stride(1),
         compressor_state_cache.stride(3),
@@ -273,10 +333,13 @@ def try_qsa_compress_groups_norm_rope_store(
         rope_cache.stride(3),
         compressor_state_block_table.stride(0),
         rows,
+        source_rows,
         compressor_state_cache.shape[0],
         num_requests,
         COMPRESSOR_STATE_SIZE=compressor_state_cache.shape[1],
         LOAD_ROPE_POSITIONS=load_rope_positions,
+        USE_SOURCE_ROW_MAP=source_row_map is not None,
+        RAW_POSITION_OFFSET=position_offset,
         norm_weight_ptr=norm_weight,
         rotary_cache_ptr=rotary_cache,
         compressed_cache_ptr=compressed_cache,

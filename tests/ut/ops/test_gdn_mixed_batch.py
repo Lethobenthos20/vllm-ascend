@@ -148,8 +148,8 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
     mocks[unused].assert_not_called()
     call = mocks[selected].call_args.kwargs
     if backend == "a5":
-        torch.testing.assert_close(call["beta"], b[prefill_tokens].transpose(0, 1).unsqueeze(0))
-        torch.testing.assert_close(call["g"], expected_g[prefill_tokens].transpose(0, 1).unsqueeze(0))
+        torch.testing.assert_close(call["beta"], b[prefill_tokens].unsqueeze(0))
+        torch.testing.assert_close(call["g"], expected_g[prefill_tokens].unsqueeze(0))
     else:
         torch.testing.assert_close(call["beta"], expected_beta[prefill_tokens].unsqueeze(0))
         torch.testing.assert_close(call["g"], expected_g[prefill_tokens].unsqueeze(0))
@@ -797,7 +797,7 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
         gate = stack.enter_context(
             patch(
                 "vllm_ascend.attention.gdn.DeviceOperator.fused_gdn_gating",
-                side_effect=lambda A, a, b, d: (a.unsqueeze(0).float() + 10, b.unsqueeze(0) + 20),
+                side_effect=lambda A, a, b, d, **kwargs: (a.unsqueeze(0).float() + 10, b.unsqueeze(0) + 20),
             )
         )
         norm = stack.enter_context(

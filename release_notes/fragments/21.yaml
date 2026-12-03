@@ -1,0 +1,11 @@
+pr: 21
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Qwen3.8-Flash-Next HC failures when graph batches contain padding
+      beyond the live block-output rows.
+  - category: bugfix
+    text: >-
+      W4A8 MoE now respects ascend_fusion_config.fusion_ops_gmmswigluquant.
+      Deployments can disable the fused activation route while retaining
+      their selected graph mode.

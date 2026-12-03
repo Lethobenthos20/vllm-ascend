@@ -1,0 +1,7 @@
+pr: 19
+entries:
+  - category: performance
+    text: >-
+      Extended Qwen4Exp fused projection preparation and cache-store paths to
+      compatible A5 MXFP configurations. Compatible MXFP8 QKV and indexer
+      weights and scales are packed during loading to share one input projection.

@@ -86,3 +86,18 @@ Regression tests require exact BF16 results at short-row boundaries and graph
 replay, and compare all 65280 finite BF16 sigmoid inputs with the native operation.
 The direct model-caller tests cover both local/SP and TP1 layouts. These targeted
 tests complement the full model GPQA comparison; they do not replace it.
+
+
+### Runtime reduction after opaque fusion
+
+The shard fusion reduces an unreduced routed tensor inside `_forward_impl` and
+returns an already-combined complete output. This status is distinct from the
+communication backend's routed-only reduction status. The outer runtime reduction
+op must query `_shared_gate_add_returns_reduced_output` before reducing again.
+A tracing-time boolean passed to the outer hook is insufficient: the hook's
+runtime op deliberately re-evaluates the active communication mode.
+
+Keep the routed-only predicate unchanged for the inner reduction. The new
+complete-output predicate is used only by the outer runtime op after fusion.
+Regression coverage exercises the inner forward and outer hook together, plus FX
+capture/replay across ALLGATHER and MC2 with fused and unfused controls.

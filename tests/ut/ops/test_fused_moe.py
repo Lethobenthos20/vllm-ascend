@@ -3500,7 +3500,7 @@ def test_shared_dp_shard_contract_rejects_partial_and_weight_sharded_values(mode
 
 
 @pytest.mark.parametrize("comm", [MoECommType.ALLGATHER, MoECommType.MC2, MoECommType.ALLTOALL, MoECommType.FUSED_MC2])
-def test_shared_dp_gate_add_reduces_partial_routed_once_before_join(monkeypatch, comm):
+def test_shared_dp_gate_add_reduces_partial_routed_once_before_join(monkeypatch, runtime_moe_all_reduce, comm):
     monkeypatch.setattr(fused_moe_module, "get_ascend_device_type", lambda: AscendDeviceType.A5)
     runner = AscendMoERunner.__new__(AscendMoERunner)
     nn.Module.__init__(runner)
@@ -3528,7 +3528,9 @@ def test_shared_dp_gate_add_reduces_partial_routed_once_before_join(monkeypatch,
     runner._sequence_parallel_context = lambda: nullcontext()
     runner._prepare_router_and_milestones = lambda prepared, hidden, logits: (logits, None, None, None)
     monkeypatch.setattr(AscendMoERunner, "_megamoe_shared_expert_fused", property(lambda _: False))
-    monkeypatch.setattr(fused_moe_module, "_EXTRA_CTX", SimpleNamespace(moe_comm_type=comm))
+    runtime_moe_all_reduce.moe_comm_type = comm
+    runner.layer_name = "test.already_fused_reduction"
+    runtime_moe_all_reduce.no_compile_layers[runner.layer_name] = runner
     reducer = MagicMock(return_value=reduced)
     monkeypatch.setattr(fused_moe_module, "tensor_model_parallel_all_reduce", reducer)
     first, last = runner._forward_impl(hidden, torch.randn(4, 3), None)
@@ -3540,3 +3542,42 @@ def test_shared_dp_gate_add_reduces_partial_routed_once_before_join(monkeypatch,
         reducer.assert_not_called()
         assert shared.forward.call_args.kwargs["routed_output"] is routed
     assert shared.forward.call_args.kwargs["routed_output_is_reduced"] is True
+
+    # Exercise the outer hook too: the former test stopped at _forward_impl
+    # and missed a second runtime all-reduce of the already-combined tensor.
+    result, is_reduced = runner._maybe_reduce_routed_output_before_transform(combined, False)
+    assert result is combined
+    assert is_reduced
+    assert reducer.call_count == int(comm is MoECommType.ALLGATHER)
+
+
+@pytest.mark.parametrize("initial_comm", [MoECommType.ALLGATHER, MoECommType.MC2])
+def test_runtime_reduction_recognizes_already_fused_shared_shards(monkeypatch, runtime_moe_all_reduce, initial_comm):
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    context = runtime_moe_all_reduce
+    context.moe_comm_type = initial_comm
+    enabled = {"value": True}
+    runner = SimpleNamespace(moe_config=SimpleNamespace(is_sequence_parallel=False))
+
+    class FusedRunner:
+        moe_config = runner.moe_config
+
+        @property
+        def _shared_gate_add_returns_reduced_output(self):
+            return enabled["value"]
+
+    name = "test.complete_fused_shared"
+    context.no_compile_layers[name] = FusedRunner()
+    reducer = MagicMock(side_effect=lambda x: x * 2)
+    monkeypatch.setattr(fused_moe_module, "tensor_model_parallel_all_reduce", reducer)
+    states = torch.full((2, 4), 7.0)
+    graph = make_fx(lambda x: torch.ops.vllm.maybe_all_reduce_tensor_model_parallel(x, name))(states)
+    for comm in (MoECommType.ALLGATHER, MoECommType.MC2, MoECommType.ALLGATHER):
+        context.moe_comm_type = comm
+        torch.testing.assert_close(graph(states), states, rtol=0, atol=0)
+    reducer.assert_not_called()
+    # The pre-existing unfused ALLGATHER path must still perform its reduction.
+    enabled["value"] = False
+    torch.testing.assert_close(graph(states), states * 2, rtol=0, atol=0)
+    reducer.assert_called_once()

@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from vllm_ascend.ops.triton.linearnorm.qsa_rmsnorm_mrope import triton_qsa_rmsnorm_mrope
+from vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope import triton_qsa_rmsnorm_mrope
 from vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_mrope import (
     triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out,
     triton_split_qkv_rmsnorm_mrope_with_gate_out,

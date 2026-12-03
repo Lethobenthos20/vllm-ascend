@@ -1,0 +1,6 @@
+pr: 20
+entries:
+  - category: bugfix
+    text: Restored Qwen3.8-Flash-Next compatibility with the official FLA Chunk32 BTH interface without requiring a private layout extension.
+  - category: performance
+    text: Removed redundant GDN gating and fused eligible A5 shared-expert gate and residual operations, preserving intermediate rounding and TP reduction boundaries.

@@ -165,6 +165,16 @@ def test_transfer_block_shape_rejects_unsupported_cache(heads, shape, step, erro
         MooncakeBaseConnectorWorker._get_transfer_block_shape(make_full_spec(num_kv_heads=heads), cache)
 
 
+def test_transfer_block_shape_flattens_contiguous_multi_head_nhd_for_tp1() -> None:
+    cache = torch.empty((2, 16, 2, 8), dtype=torch.float16)
+
+    assert MooncakeBaseConnectorWorker._get_transfer_block_shape(
+        make_full_spec(num_kv_heads=2),
+        cache,
+        tp_size=1,
+    ) == (1, 32, 8)
+
+
 @pytest.mark.parametrize(
     "shape",
     [

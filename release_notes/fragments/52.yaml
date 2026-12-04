@@ -1,0 +1,7 @@
+pr: 52
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Qwen4 requests started with `--language-model-only` failing with
+      HTTP 500 because the Ascend QSA path expected multimodal MRoPE fields
+      that text-only model conversion removes.

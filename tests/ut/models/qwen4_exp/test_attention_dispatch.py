@@ -27,7 +27,7 @@ def implementation():
     return namespace
 
 
-def run_stub_batch(implementation, phases, query_lengths, kv_lengths):
+def run_stub_batch(implementation, phases, query_lengths, kv_lengths, union_error=None):
     starts = [0]
     for length in query_lengths:
         starts.append(starts[-1] + length)
@@ -43,6 +43,8 @@ def run_stub_batch(implementation, phases, query_lengths, kv_lengths):
 
     def union(q, k, v, idx, table, requests, positions, lengths, out, *, request_index, prepared):
         assert torch.all(requests == request_index)
+        if union_error is not None:
+            raise RuntimeError(union_error)
         calls.append(("union", q.flatten().tolist()))
         out.fill_(7)
         return out
@@ -51,6 +53,8 @@ def run_stub_batch(implementation, phases, query_lengths, kv_lengths):
         assert query_starts[0] == 0 and query_starts[-1] == q.shape[0]
         for start, end, request in zip(query_starts, query_starts[1:], request_indices):
             assert torch.all(requests[start:end] == request)
+        if union_error is not None:
+            raise RuntimeError(union_error)
         calls.append(("union_batch", q.flatten().tolist()))
         out.fill_(7)
         return out
@@ -87,6 +91,21 @@ def run_stub_batch(implementation, phases, query_lengths, kv_lengths):
 def test_prefill_uses_union_for_first_crossing_and_cached_chunks(implementation):
     calls = run_stub_batch(implementation, [True, True, True], [2, 4, 1], [2, 24578, 24577])
     assert calls == [("union_batch", list(range(7)))]
+
+
+@pytest.mark.parametrize("phases", [[True, False], [True, True, False]])
+def test_missing_union_operator_replays_all_rows_with_gbsa(implementation, phases):
+    args = (implementation, phases, [2] * len(phases), [8] * len(phases))
+    error = "aclnnQsaUnionInputs or aclnnQsaUnionInputsGetWorkspaceSize not in libopapi.so"
+    expected = [("gbsa", list(range(2 * len(phases))))]
+    assert run_stub_batch(*args, union_error=error) == expected
+    assert run_stub_batch(*args) == expected
+
+
+def test_union_execution_error_propagates(implementation):
+    with pytest.raises(RuntimeError, match="invalid block table"):
+        run_stub_batch(implementation, [True], [2], [8], union_error="invalid block table")
+    assert implementation["_union_inputs_available"]
 
 
 def test_pure_decode_is_one_gbsa_call_including_mtp(implementation):

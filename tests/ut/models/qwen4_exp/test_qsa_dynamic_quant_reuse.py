@@ -37,6 +37,12 @@ class AscendLinearMethod:
     def __init__(self):
         self.quant_method = AscendW8A8DynamicLinearMethod()
 
+    def apply(self, layer, x):
+        if isinstance(x, torch.Tensor):
+            x = self.quant_method.prepare_input_for_overlap(layer, x)
+        accum = x.quantized.int() @ layer.weight.int()
+        return (accum.float() * x.scale[:, None]).to(x.output_dtype)
+
 
 class AscendQKVParallelLinear:
     def __init__(self, width=8):
@@ -48,10 +54,8 @@ class AscendQKVParallelLinear:
         self.weight = (torch.arange(width * 8).reshape(8, width) % 17 - 8).to(torch.int8)
 
     def __call__(self, x):
-        if isinstance(x, torch.Tensor):
-            x = self.quant_method.quant_method.prepare_input_for_overlap(self, x)
-        accum = x.quantized.int() @ self.weight.int()
-        return (accum.float() * x.scale[:, None]).to(x.output_dtype), None
+        assert isinstance(x, torch.Tensor)
+        return self.quant_method.apply(self, x), None
 
 
 class AscendReplicatedLinear(AscendQKVParallelLinear):
@@ -69,10 +73,11 @@ def model_methods(projection):
     owner = next(x for x in tree.body if isinstance(x, ast.ClassDef) and x.name == "AscendQSAIndexer")
     indexer_forward = next(x for x in owner.body if isinstance(x, ast.FunctionDef) and x.name == "forward")
     indexer_forward.name = "indexer_forward"
+    project_qk = next(x for x in owner.body if isinstance(x, ast.FunctionDef) and x.name == "project_qk")
     opaque_op = next(
         x for x in tree.body if isinstance(x, ast.FunctionDef) and x.name == "_qsa_shared_dynamic_quant_with_output"
     )
-    tree.body = [indexer_forward, opaque_op]
+    tree.body = [indexer_forward, project_qk, opaque_op]
     ns = vars(projection).copy()
     ns.update(LayerNameType=str, _resolve_layer_name=lambda x: x)
     exec(compile(tree, str(source), "exec"), ns)
@@ -103,8 +108,8 @@ def test_sharing_matches_both_projections_and_saves_one_quantization(projection,
     want_main, _ = main(hidden)
     want_side, _ = side(hidden[:active])
     prepared = projection.prepare_qsa_dynamic_quant(main, hidden)
-    shared_main, _ = main(prepared)
-    shared_side, _ = side(projection.qsa_dynamic_quant_prefix(prepared, active))
+    shared_main = main.quant_method.apply(main, prepared)
+    shared_side = side.quant_method.apply(side, projection.qsa_dynamic_quant_prefix(prepared, active))
 
     assert main.quant_method.quant_method.quant_calls == 2
     assert side.quant_method.quant_method.quant_calls == 1
@@ -151,14 +156,20 @@ def test_opaque_owner_forwards_shared_prefix_to_indexer(model_methods, pcp, fuse
         assert prepared.quantized.shape == (expected_rows, 8)
         assert prepared.scale.shape == (expected_rows,)
         assert pos.shape[-1] == expected_rows
-        result, _ = side(prepared)
-        return result, result
+        return model_methods["project_qk"](indexer, prepared, pos)
 
     indexer = SimpleNamespace(
+        index_qk_proj=side,
+        index_n_heads=3,
+        index_kv_heads=1,
+        index_head_dim=2,
+        q_layernorm=None,
+        _fused_norm_rope_eligible=lambda q, pos: True,
+        _fused_norm_rope=lambda q, norm, pos: q,
         _metadata=lambda: (metadata, metadata),
         project_qk=project_qk,
         _update_and_compress=lambda *args, **kwargs: None,
-        _select=lambda x, metadata, out, **kwargs: x,
+        _select=lambda x, metadata, out, **kwargs: x.flatten(1),
         skip_topk=False,
     )
 
@@ -288,15 +299,15 @@ def test_mxfp_owner_routes_dual_outputs_without_repeating_index_projection(model
     side_output = torch.empty((17, 8), dtype=hidden.dtype)
     calls = []
 
-    def main(packet):
+    def main(layer, packet):
         assert packet is prepared
         calls.append("main")
-        return main_output, None
+        return main_output
 
-    def side(packet):
+    def side(layer, packet):
         assert packet is prepared
         calls.append("indexer")
-        return side_output, None
+        return side_output
 
     def run(*args, **kwargs):
         calls.append(kwargs)
@@ -305,8 +316,8 @@ def test_mxfp_owner_routes_dual_outputs_without_repeating_index_projection(model
         fuse_indexer_projection=False,
         use_fused_qsa_prepare=True,
         layer_name="mtp.attn" if mtp else "layers.3.attn",
-        qkv_proj=main,
-        indexer=SimpleNamespace(index_qk_proj=side),
+        qkv_proj=SimpleNamespace(quant_method=SimpleNamespace(apply=main)),
+        indexer=SimpleNamespace(index_qk_proj=SimpleNamespace(quant_method=SimpleNamespace(apply=side))),
         _main_fused_norm_rope_eligible=lambda *args: True,
         _run_qsa=run,
     )

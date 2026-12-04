@@ -363,6 +363,24 @@ def apply_qsa_rope(
     return torch.cat((rotated, tensor[..., rotary_dim:]), dim=-1)
 
 
+def _fused_rope_sections(
+    rotary_emb: torch.nn.Module,
+    positions: torch.Tensor,
+) -> list[int]:
+    """Return three-axis sections for fused QSA rotary kernels.
+
+    Upstream removes the Qwen4 MRoPE fields when ``--language-model-only`` is
+    selected.  Text-only RoPE still uses the temporal position for every
+    rotary lane, which is represented by a full temporal section here.
+    """
+    sections = getattr(rotary_emb, "mrope_section", None)
+    if sections:
+        return list(sections)
+    if positions.ndim in (1, 2):
+        return [int(rotary_emb.rotary_dim) // 2, 0, 0]
+    raise ValueError("QSA fused RoPE requires one or three position axes")
+
+
 class AscendQSAIndexer(upstream_indexer.QSAIndexer):
     """QSA indexer using NPU-compatible cache, RoPE and top-k operators."""
 
@@ -472,7 +490,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             weight=norm.weight,
             cos_sin=cos_sin,
             eps=norm.variance_epsilon,
-            mrope_section=list(self.rotary_emb.mrope_section) if positions.ndim == 2 else [],
+            mrope_section=_fused_rope_sections(self.rotary_emb, positions) if positions.ndim == 2 else [],
             rope_dim=self.rotary_emb.rotary_dim,
             **({"positions": positions} if direct_rotary else {}),
         )
@@ -1457,8 +1475,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_dim,
             eps=self.q_norm.variance_epsilon,
-            mrope_section=list(self.rotary_emb.mrope_section),
-            is_interleaved=self.rotary_emb.mrope_interleaved,
+            mrope_section=_fused_rope_sections(self.rotary_emb, positions),
+            is_interleaved=getattr(self.rotary_emb, "mrope_interleaved", False),
             rope_dim=self.rotary_emb.rotary_dim,
             weight_offset=1.0,
         )
@@ -1502,7 +1520,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             index_head_size=self.indexer.index_head_dim,
             eps=self.q_norm.variance_epsilon,
             index_eps=self.indexer.q_layernorm.variance_epsilon,
-            mrope_section=list(self.rotary_emb.mrope_section),
+            mrope_section=_fused_rope_sections(self.rotary_emb, positions),
             rope_dim=self.rotary_emb.rotary_dim,
             index_projection=index_projection,
         )

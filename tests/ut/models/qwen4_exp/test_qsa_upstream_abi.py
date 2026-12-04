@@ -193,6 +193,43 @@ def test_text_only_indexer_uses_fused_rope_without_mrope_sections(monkeypatch) -
         torch.testing.assert_close(call.kwargs["positions"], positions)
 
 
+def test_language_model_only_fused_prepare_uses_temporal_rope_section(monkeypatch) -> None:
+    layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
+    torch.nn.Module.__init__(layer)
+    cache = torch.empty((8, 64), dtype=torch.bfloat16)
+    layer.rotary_emb = SimpleNamespace(
+        rotary_dim=64,
+        _match_cos_sin_cache_dtype=Mock(return_value=cache),
+    )
+    norm = SimpleNamespace(weight=torch.empty(256, dtype=torch.bfloat16), variance_epsilon=1e-6)
+    layer.q_norm = norm
+    layer.k_norm = norm
+    layer.num_heads = 2
+    layer.num_kv_heads = 1
+    layer.head_dim = 256
+    layer.indexer = SimpleNamespace(
+        index_n_heads=4,
+        index_head_dim=128,
+        q_layernorm=SimpleNamespace(weight=torch.empty(128, dtype=torch.bfloat16), variance_epsilon=1e-6),
+    )
+    projection = torch.empty((2, 2176), dtype=torch.bfloat16)
+    positions = torch.tensor([1, 3])
+    gate = torch.empty((2, 2, 256), dtype=torch.bfloat16)
+    outputs = tuple(torch.empty(0) for _ in range(5))
+    fused = Mock(return_value=outputs)
+    monkeypatch.setattr(
+        torch.ops.vllm,
+        "triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out",
+        fused,
+        raising=False,
+    )
+
+    assert layer._project_qkv_indexer_gate(projection, positions, gate) is outputs
+    assert fused.call_args.kwargs["mrope_section"] == [32, 0, 0]
+    assert fused.call_args.kwargs["cos_sin"] is cache
+    assert fused.call_args.kwargs["positions"] is positions
+
+
 @pytest.mark.parametrize("pcp_mode", ["none", "restore", "row_map", "skip_topk"])
 def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp_mode) -> None:
     pcp = pcp_mode != "none"

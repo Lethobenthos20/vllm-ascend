@@ -11,6 +11,8 @@ from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 
 import vllm_ascend.models.qwen4_exp.model  # noqa: F401
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
+    _hc_combine_final_norm,
+    _hc_combine_final_norm_segmented,
     grouped_gemma_rmsnorm,
     hc_combine,
     hc_combine_norm,
@@ -248,3 +250,19 @@ def test_qwen4_exp_hc_fullgraph_captures_all_custom_ops() -> None:
     captured = {target for target in captured_targets if "qwen4_exp_ascend" in target}
     if not expected_targets.issubset(captured):
         raise AssertionError(f"fullgraph is missing custom ops: {expected_targets - captured}")
+
+
+@pytest.mark.parametrize("block_rows", [0, 3, 8])
+@pytest.mark.parametrize("combine_norm", [_hc_combine_final_norm, _hc_combine_final_norm_segmented])
+def test_final_combine_norm_preserves_graph_padding(combine_norm, block_rows):
+    rows = 8
+    residual = torch.randn(rows, HYPER_HIDDEN_SIZE, dtype=DTYPE)
+    block = torch.randn(block_rows, HIDDEN_SIZE, dtype=DTYPE)
+    gates = torch.rand(rows, HC_COUNT, dtype=DTYPE)
+    weight = torch.randn(HIDDEN_SIZE, dtype=DTYPE)
+    expected = residual.float().reshape(rows, HC_COUNT, HIDDEN_SIZE).clone()
+    expected[:block_rows] += block.float().unsqueeze(1) * gates[:block_rows].float().unsqueeze(-1)
+    expected = expected.flatten(1).to(DTYPE)
+    combined, normalized = combine_norm(residual.npu(), block.npu(), gates.npu(), weight.npu(), EPS, HC_COUNT)
+    assert_close("final combine", combined, expected)
+    assert_close("final norm", normalized, reference_grouped_norm(expected, weight, EPS, HC_COUNT))

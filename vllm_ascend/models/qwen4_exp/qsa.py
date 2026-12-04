@@ -593,7 +593,10 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         hidden_states: torch.Tensor | PreparedLinearInput,
         positions: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        qk, _ = self.index_qk_proj(hidden_states)
+        if isinstance(hidden_states, PreparedLinearInput):
+            qk = self.index_qk_proj.quant_method.apply(self.index_qk_proj, hidden_states)
+        else:
+            qk, _ = self.index_qk_proj(hidden_states)
         q_raw, token_k = qk.split(
             (
                 self.index_n_heads * self.index_head_dim,
@@ -1706,7 +1709,9 @@ def _qsa_shared_dynamic_quant_with_output(
         )
         return
     prepared = prepare_qsa_dynamic_quant(layer.qkv_proj, hidden_states)
-    qkv, _ = layer.qkv_proj(prepared)
+    # The shared activation packet already contains the 2D quantized tensor
+    # and its scales. The generic linear wrapper only flattens tensor inputs.
+    qkv = layer.qkv_proj.quant_method.apply(layer.qkv_proj, prepared)
     if (
         layer.use_fused_qsa_prepare
         and can_fuse_qsa_separate_projection_prepare(layer.qkv_proj, layer.indexer.index_qk_proj)
@@ -1716,7 +1721,8 @@ def _qsa_shared_dynamic_quant_with_output(
         and (not layer.layer_name.startswith("mtp.") or not torch.npu.is_current_stream_capturing())
         and layer._main_fused_norm_rope_eligible(qkv, positions)
     ):
-        index_projection, _ = layer.indexer.index_qk_proj(prepared)
+        index_qk_proj = layer.indexer.index_qk_proj
+        index_projection = index_qk_proj.quant_method.apply(index_qk_proj, prepared)
         layer._run_qsa(
             hidden_states,
             positions,

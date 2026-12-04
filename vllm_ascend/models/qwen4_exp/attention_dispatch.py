@@ -171,6 +171,9 @@ def prepare_qsa_union_batches(
     return replace(request_plan, prepared_union_batches=tuple(prepared))
 
 
+_union_inputs_available = True
+
+
 def dispatch_qsa_attention(
     query: torch.Tensor,
     key_cache: torch.Tensor,
@@ -186,7 +189,8 @@ def dispatch_qsa_attention(
     # None is the decode-only metadata sentinel, including graph capture.
     # Device KV
     # lengths, positions and page tables may change between graph replays.
-    if request_plan is None:
+    global _union_inputs_available
+    if request_plan is None or not _union_inputs_available:
         return qsa_gbsa_attention(
             query,
             key_cache,
@@ -202,34 +206,50 @@ def dispatch_qsa_attention(
     for batch_index, batch in enumerate(request_plan.union_batches):
         rows = slice(batch.query_start, batch.query_end)
         prepared = request_plan.prepared_union_batches[batch_index]
-        if len(batch.request_indices) == 1:
-            qsa_union_gbsa_attention(
-                query[rows],
+        try:
+            if len(batch.request_indices) == 1:
+                qsa_union_gbsa_attention(
+                    query[rows],
+                    key_cache,
+                    value_cache,
+                    compact_indices[rows],
+                    block_table,
+                    token_to_req[rows],
+                    logical_positions[rows],
+                    seq_lens,
+                    output[rows],
+                    request_index=batch.request_indices[0],
+                    prepared=prepared,
+                )
+            else:
+                qsa_union_gbsa_attention_batch(
+                    query[rows],
+                    key_cache,
+                    value_cache,
+                    compact_indices[rows],
+                    block_table,
+                    token_to_req[rows],
+                    logical_positions[rows],
+                    seq_lens,
+                    output[rows],
+                    query_starts=batch.query_starts,
+                    request_indices=batch.request_indices,
+                    prepared=prepared,
+                )
+        except RuntimeError as exc:
+            if "aclnnQsaUnionInputs or aclnnQsaUnionInputsGetWorkspaceSize not in" not in str(exc):
+                raise
+            _union_inputs_available = False
+            return qsa_gbsa_attention(
+                query,
                 key_cache,
                 value_cache,
-                compact_indices[rows],
+                compact_indices,
                 block_table,
-                token_to_req[rows],
-                logical_positions[rows],
+                token_to_req,
+                logical_positions,
                 seq_lens,
-                output[rows],
-                request_index=batch.request_indices[0],
-                prepared=prepared,
-            )
-        else:
-            qsa_union_gbsa_attention_batch(
-                query[rows],
-                key_cache,
-                value_cache,
-                compact_indices[rows],
-                block_table,
-                token_to_req[rows],
-                logical_positions[rows],
-                seq_lens,
-                output[rows],
-                query_starts=batch.query_starts,
-                request_indices=batch.request_indices,
-                prepared=prepared,
+                output,
             )
     for start, end in request_plan.decode_spans:
         rows = slice(start, end)

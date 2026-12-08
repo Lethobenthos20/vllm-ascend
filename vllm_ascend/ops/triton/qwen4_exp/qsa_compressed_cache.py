@@ -5,6 +5,8 @@
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from vllm_ascend.ops.triton.qwen4_exp.qsa import _qsa_indexer_div
+
 _PACKED_KEY_WORDS = 64
 _PACKED_POSITION_WIDTH = 3
 _PACKED_PAYLOAD_WIDTH = _PACKED_KEY_WORDS + _PACKED_POSITION_WIDTH
@@ -27,6 +29,21 @@ def _rotary_row(cache, position, rows: tl.constexpr, stride: tl.constexpr):
     row = cache + position * stride
     offsets = tl.arange(0, 32)
     return tl.load(row + offsets).to(tl.float32), tl.load(row + 32 + offsets).to(tl.float32)
+
+
+@triton.jit
+def _quantize_compressed_segments(lo, hi, tail):
+    """Match the Indexer per-token/head E4M3 quantizer after BF16 MRoPE rounding."""
+    lo = lo.to(tl.float32)
+    hi = hi.to(tl.float32)
+    tail = tail.to(tl.float32)
+    absmax = tl.maximum(tl.maximum(tl.max(tl.abs(lo), 0), tl.max(tl.abs(hi), 0)), tl.max(tl.abs(tail), 0))
+    scale = _qsa_indexer_div(absmax, 448.0)
+    scale = tl.where(scale == 0.0, 1.0, scale)
+    lo = _qsa_indexer_div(lo, scale).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    hi = _qsa_indexer_div(hi, scale).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    tail = _qsa_indexer_div(tail, scale).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    return lo, hi, tail, scale
 
 
 @triton.jit
@@ -63,6 +80,10 @@ def _compress_qsa_groups_norm_mrope_store_segments_kernel(
     norm_weight_ptr,
     rotary_cache_ptr,
     compressed_cache_ptr,
+    compressed_scale_ptr,
+    QUANTIZE_INDEXER: tl.constexpr,
+    scale_stride_block: tl.constexpr,
+    scale_stride_token: tl.constexpr,
     rotary_cache_rows: tl.constexpr,
     rotary_cache_stride: tl.constexpr,
     compressed_stride_block: tl.constexpr,
@@ -190,6 +211,13 @@ def _compress_qsa_groups_norm_mrope_store_segments_kernel(
             + slot64 // compressed_page_size * compressed_stride_block
             + slot64 % compressed_page_size * compressed_stride_token
         )
+        if QUANTIZE_INDEXER:
+            lo, hi, tail, scale = _quantize_compressed_segments(lo, hi, tail)
+            scale_offset = (
+                slot64 // compressed_page_size * scale_stride_block
+                + slot64 % compressed_page_size * scale_stride_token
+            )
+            tl.store(compressed_scale_ptr + scale_offset, scale)
         half = tl.arange(0, 32)
         tl.store(destination + half * compressed_stride_dim, lo)
         tl.store(destination + (half + 32) * compressed_stride_dim, hi)
@@ -213,8 +241,9 @@ def try_qsa_compress_groups_norm_rope_store(
     norm_eps: float,
     source_row_map: torch.Tensor | None = None,
     packed_payload: torch.Tensor | None = None,
+    compressed_scale_cache: torch.Tensor | None = None,
 ) -> bool:
-    """Launch the fused BF16 ratio-four layout, returning False for fallback."""
+    """Pool/Norm/MRoPE/store BF16 or E4M3+FP32 scales in one launch."""
     rows = token_to_req.numel()
     if not HAS_TRITON or raw_keys.device.type != "npu" or compress_ratio != 4 or not rows:
         return False
@@ -233,7 +262,7 @@ def try_qsa_compress_groups_norm_rope_store(
         raw_positions = packed_payload
         position_offset = _PACKED_KEY_WORDS
 
-    for tensor in (raw_keys, compressor_state_cache, compressed_cache, norm_weight, rotary_cache):
+    for tensor in (raw_keys, compressor_state_cache, norm_weight, rotary_cache):
         if (
             not tensor.ndim
             or tensor.dtype != torch.bfloat16
@@ -241,6 +270,22 @@ def try_qsa_compress_groups_norm_rope_store(
             or tensor.stride(-1) != 1
         ):
             return False
+    quantized = compressed_scale_cache is not None
+    expected_dtype = torch.float8_e4m3fn if quantized else torch.bfloat16
+    if (
+        compressed_cache.dtype != expected_dtype
+        or compressed_cache.device != raw_keys.device
+        or not compressed_cache.ndim
+        or compressed_cache.stride(-1) != 1
+    ):
+        return False
+    if quantized and (
+        compressed_scale_cache.shape != compressed_cache.shape[:3]
+        or compressed_scale_cache.dtype != torch.float32
+        or compressed_scale_cache.device != raw_keys.device
+        or compressed_scale_cache.stride(2) != 1
+    ):
+        return False
     key_storage_width = 2 * _PACKED_PAYLOAD_WIDTH if packed_payload is not None else 128
     if raw_keys.ndim != 3 or raw_keys.shape[1:] != (1, key_storage_width):
         return False
@@ -342,7 +387,11 @@ def try_qsa_compress_groups_norm_rope_store(
         RAW_POSITION_OFFSET=position_offset,
         norm_weight_ptr=norm_weight,
         rotary_cache_ptr=rotary_cache,
-        compressed_cache_ptr=compressed_cache,
+        compressed_cache_ptr=compressed_cache.view(torch.uint8) if quantized else compressed_cache,
+        compressed_scale_ptr=compressed_scale_cache if quantized else compressed_cache,
+        QUANTIZE_INDEXER=quantized,
+        scale_stride_block=compressed_scale_cache.stride(0) if quantized else 0,
+        scale_stride_token=compressed_scale_cache.stride(1) if quantized else 0,
         rotary_cache_rows=rotary_cache.shape[0],
         rotary_cache_stride=rotary_cache.stride(0),
         compressed_stride_block=compressed_cache.stride(0),

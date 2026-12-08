@@ -135,7 +135,9 @@ def test_qsa_uses_fused_sparse_backends_and_qkv_projection() -> None:
     assert "gated = flat_output * torch.sigmoid" in qsa
     assert "return self.token_topk // self.compress_ratio + self.compress_ratio - 1" in qsa
     assert "return self.token_topk + self.compress_ratio - 1" in qsa
-    assert "selected_indices[:, :packed_width]" in qsa
+    assert "compact_indices = _compact_qsa_indices(layer, num_tokens)" in qsa
+    assert "return layer.topk_indices_buffer[:num_tokens, :width]" in qsa
+    assert "width = layer.indexer.token_topk // ratio + ratio - 1" in qsa
     assert "output_width = packed_width if hotpath else token_topk + compress_ratio - 1" in lightning
     assert "if not hotpath:" in lightning
     assert "out.fill_(-1)" in lightning

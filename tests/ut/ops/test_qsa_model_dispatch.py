@@ -33,7 +33,9 @@ def _load_dispatch(class_name, methods, base, **dependencies):
             type_ignores=[],
         )
     )
-    namespace = {"torch": torch, "Base": base, "use_qsa_hotpath": lambda: True, **dependencies}
+    from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE, MXFP8_GROUP_SIZE, MXFP8_HEAD_DIM
+
+    namespace = {"torch": torch, "Base": base, "use_qsa_hotpath": lambda: True, "GBSA_PAGE_SIZE": GBSA_PAGE_SIZE, "MXFP8_GROUP_SIZE": MXFP8_GROUP_SIZE, "MXFP8_HEAD_DIM": MXFP8_HEAD_DIM, **dependencies}
     exec(compile(module, str(path), "exec"), namespace)
     return namespace[class_name]()
 

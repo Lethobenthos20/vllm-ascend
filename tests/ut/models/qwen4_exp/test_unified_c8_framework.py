@@ -303,3 +303,38 @@ def test_prefill_reuses_union_layout_only_for_request_supersets(monkeypatch):
     layer.indexer.token_topk = 32
     builder._prepare_request_layout(layer, meta, {"raw": side})
     assert meta.qsa_dense_page_layouts
+
+
+def test_c8_owner_fused_projection_keeps_four_cache_update_contract(monkeypatch):
+    """Exercise the real owner transaction that graph warmup uses, not just cache planning."""
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+    hidden = torch.zeros(1, 256, dtype=torch.bfloat16)
+    key = hidden.view(1, 1, 256)
+    caches = (torch.empty(1, 8, 1, 256, dtype=torch.float8_e4m3fn),
+              torch.empty(1, 8, 1, 256, dtype=torch.float8_e4m3fn),
+              torch.empty(1, 8, 1, 8, dtype=torch.uint8),
+              torch.empty(1, 8, 1, 32, dtype=torch.uint8))
+    main = SimpleNamespace(num_actual_tokens=1, slot_mapping=torch.zeros(1, dtype=torch.int64))
+    side = SimpleNamespace(num_actual_tokens=1, token_to_req=torch.zeros(1, dtype=torch.int32),
+                           logical_positions=torch.zeros(1, dtype=torch.int32), seq_lens=torch.ones(1, dtype=torch.int32))
+    selected = torch.zeros(1, 515, dtype=torch.int32)
+    indexer = Mock(return_value=(selected, None))
+    indexer.raw_key_cache = SimpleNamespace(prefix="raw")
+    indexer.skip_topk = False
+    indexer.output_width = 515
+    impl = SimpleNamespace(do_kv_cache_update=Mock(), forward=Mock())
+    layer = SimpleNamespace(layer_name="main", kv_cache=caches, indexer=indexer, impl=impl,
+                            topk_indices_buffer=selected,
+                            _can_fuse_main_kv_store=qsa.AscendQwen4ExpQSAAttention._can_fuse_main_kv_store)
+    monkeypatch.setattr(qsa, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"main":main,"raw":side}))
+    monkeypatch.setattr(qsa, "wait_for_kv_layer_from_connector", Mock())
+    monkeypatch.setattr(qsa, "maybe_save_kv_layer_to_connector", Mock())
+    monkeypatch.setattr(qsa, "attention_transfer_window", nullcontext)
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
+    qsa.AscendQwen4ExpQSAAttention._run_qsa(layer, hidden, torch.zeros(1,dtype=torch.long), key,key,key,hidden)
+    impl.do_kv_cache_update.assert_called_once()
+    assert impl.do_kv_cache_update.call_args.args[3] is caches
+    assert indexer.call_args.kwargs["main_key_cache"] is None
+    assert indexer.call_args.kwargs["main_value_cache"] is None
+    assert impl.forward.call_args.args[2] is caches

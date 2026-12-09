@@ -1983,7 +1983,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if query is None or key is None or value is None:
             raise RuntimeError("QSA preparation did not produce Q/K/V tensors")
         pcp_context = getattr(side_metadata, "pcp_context", None)
-        main_key_cache, main_value_cache = (_qsa_cache_store_view(cache) for cache in self.kv_cache)
+        # C8 adds K/V scale pages; only data pages enter the BF16 joint-store predicate.
+        # Its dtype check rejects C8 so the quantizing update below retains all four caches.
+        main_key_cache, main_value_cache = (_qsa_cache_store_view(cache) for cache in self.kv_cache[:2])
         write_key, write_value = key, value
         source_row_map = None
         if pcp_context is not None:

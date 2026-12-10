@@ -425,6 +425,20 @@ class FusedMC2CommImpl(MoECommMethod):
         if rank_mask_enabled and mc2_group.ranks != get_ep_group().ranks:
             raise ValueError("[FT] MegaMoe requires the EP and MC2 groups to have identical rank order.")
         if getattr(self, "mega_moe_backend", "cann") == "deepep":
+            # DeepEP's SHMEM runtime queries the current ACL device while its
+            # native SymmBuffer is being constructed.  Model initialization can
+            # run long after the worker's initial set_device(), so re-activate
+            # the device context on this thread immediately before entering the
+            # native runtime.  Without this, aclrtGetDevice() can report -1 and
+            # HYBM import fails even though torch tracks the intended device.
+            current_device = torch.npu.current_device()
+            torch.npu.set_device(current_device)
+            torch.npu.current_stream()
+            logger.info(
+                "Initializing DeepEP MegaMoE SymmBuffer on NPU device %d: world_size=%d.",
+                current_device,
+                torch.distributed.get_world_size(group=mc2_group.device_group),
+            )
             buffer = self.get_symm_buffer_for_mega_moe(
                 mc2_group.device_group,
                 params["num_experts"],

@@ -70,12 +70,23 @@ def get_moe_comm_method(
 
 def setup_moe_comm_method(moe_config):
     if moe_config.ep_size > 1:
-        _MoECommMethods[_moe_config_key(MoECommType.ALLTOALL, moe_config)] = AlltoAllCommImpl(moe_config)
-        _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)
-        _MoECommMethods[_moe_config_key(MoECommType.MC2, moe_config)] = MC2CommImpl(moe_config)
-        _MoECommMethods[_moe_config_key(MoECommType.FUSED_MC2, moe_config)] = FusedMC2CommImpl(moe_config)
+        implementations = (
+            (MoECommType.ALLTOALL, AlltoAllCommImpl),
+            (MoECommType.ALLGATHER, AllGatherCommImpl),
+            (MoECommType.MC2, MC2CommImpl),
+            (MoECommType.FUSED_MC2, FusedMC2CommImpl),
+        )
     else:
-        _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)
+        implementations = ((MoECommType.ALLGATHER, AllGatherCommImpl),)
+
+    # A model calls this once per MoE layer. Communication methods own mutable
+    # process-wide resources (HCCL names and, for MegaMoE, a SHMEM runtime), so
+    # rebuilding them for every layer leaks the previous owner and makes lazy
+    # initialization happen from whichever compiled layer executes first.
+    for comm_type, implementation in implementations:
+        key = _moe_config_key(comm_type, moe_config)
+        if key not in _MoECommMethods:
+            _MoECommMethods[key] = implementation(moe_config)
 
 
 @dataclass
@@ -333,6 +344,14 @@ class FusedMC2CommImpl(MoECommMethod):
         self.swiglu_limit = 0.0 if moe_config.swiglu_limit is None else moe_config.swiglu_limit
         self.swiglu_alpha = 1.0 if moe_config.swiglu_alpha is None else moe_config.swiglu_alpha
         self.swiglu_beta = 0.0 if moe_config.swiglu_beta is None else moe_config.swiglu_beta
+
+        if self.enable_fused_mc2 == 1 and self.mega_moe_backend == "deepep":
+            # DeepEP initializes an ACL SHMEM runtime. Do this while the model
+            # is being constructed, before the first MoE call enters the
+            # TorchDynamo/ACL graph executor. Initializing from inside that
+            # executor makes aclshmemx_init_attr fail even when the worker's
+            # current NPU device is correct.
+            self.mega_moe_symm_buffer = self._init_mega_moe_symm_buffer(is_decode_only_node=False)
 
     def pad_and_split_input_ids(self, input_ids):
         return self.prepare_finalize.pad_and_split_input_ids(input_ids)  # type: ignore[attr-defined]

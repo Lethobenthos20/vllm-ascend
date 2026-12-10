@@ -1124,8 +1124,33 @@ def test_shared_expert_mlp_path_preserves_quant_and_lora_semantics(
     shared_experts.quant_type = quant_type
     shared_experts.lora_context = object() if has_active_lora else None
     monkeypatch.setattr(shared_experts_module, "has_lora", lambda _: has_active_lora)
+    monkeypatch.setattr(
+        shared_experts_module.torch.ops._C_ascend,
+        "npu_swiglu_group_quant",
+        MagicMock(),
+        raising=False,
+    )
 
     assert shared_experts._select_mlp_path() is expected_path
+
+
+def test_w4a8_mxfp_shared_expert_falls_back_when_swiglu_op_missing(monkeypatch):
+    shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
+    shared_experts.layer = SimpleNamespace(
+        gate_up_proj=SimpleNamespace(weight_scale=torch.ones(1)),
+        down_proj=SimpleNamespace(weight_scale=torch.ones(1)),
+    )
+    shared_experts.quant_type = QuantType.W4A8MXFP
+    shared_experts.lora_context = None
+    shared_experts.situ_activation = None
+    monkeypatch.setattr(shared_experts_module, "has_lora", lambda _: False)
+    monkeypatch.delattr(
+        shared_experts_module.torch.ops._C_ascend,
+        "npu_swiglu_group_quant",
+        raising=False,
+    )
+
+    assert shared_experts._select_mlp_path() is SharedExpertMLPPath.LINEAR_WRAPPER
 
 
 @pytest.mark.parametrize("quant_type", [QuantType.W8A8, QuantType.W4A8])

@@ -1456,7 +1456,15 @@ class AscendSharedExperts:
         # This MXFP path currently represents W4A8MXFP only (MXFP4 weights
         # with MXFP8 activations).
         if has_quantized_shared_without_lora and self.quant_type == QuantType.W4A8MXFP:
-            return SharedExpertMLPPath.A8_MXFP_FUSED
+            if getattr(self, "situ_activation", None) is not None or hasattr(
+                torch.ops._C_ascend, "npu_swiglu_group_quant"
+            ):
+                return SharedExpertMLPPath.A8_MXFP_FUSED
+            logger.info_once(
+                "npu_swiglu_group_quant is unavailable; falling back to the "
+                "registered W4A8MXFP linear wrappers for shared experts."
+            )
+            return SharedExpertMLPPath.LINEAR_WRAPPER
         # Selecting this path does not guarantee fusion: tensor metadata and
         # the Down scheme are checked after the registered Gate-Up linear.
         if not has_lora(self.lora_context) and self.quant_type == QuantType.W8A8MXFP:

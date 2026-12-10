@@ -53,6 +53,16 @@ from vllm_ascend.quantization.quant_type import QuantType
 _MoECommMethods: dict[tuple[MoECommType | None, tuple[int, ...]], MoECommMethod] = {}
 
 
+def _activate_acl_device(device: int) -> tuple[int, int]:
+    """Force the current ACL thread onto ``device`` and return its state."""
+    import acl
+
+    status = acl.rt.set_device(device)
+    if status != 0:
+        raise RuntimeError(f"acl.rt.set_device({device}) failed with status={status}")
+    return acl.rt.get_device()
+
+
 def _moe_config_key(
     moe_comm_type: MoECommType | None, moe_config: FusedMoEConfig | None
 ) -> tuple[MoECommType | None, tuple[int, ...]]:
@@ -463,11 +473,19 @@ class FusedMC2CommImpl(MoECommMethod):
                 cpu_group if isinstance(cpu_group, torch.distributed.ProcessGroup) else mc2_group.device_group
             )
             control_backend = "gloo" if control_group is cpu_group else "device"
+            acl_device, acl_status = (
+                _activate_acl_device(current_device)
+                if isinstance(control_group, torch.distributed.ProcessGroup)
+                else (current_device, 0)
+            )
             logger.info(
-                "Initializing DeepEP MegaMoE SymmBuffer on NPU device %d: world_size=%d, control_backend=%s.",
+                "Initializing DeepEP MegaMoE SymmBuffer on NPU device %d: world_size=%d, "
+                "control_backend=%s, acl_device=%d, acl_status=%d.",
                 current_device,
                 torch.distributed.get_world_size(group=control_group),
                 control_backend,
+                acl_device,
+                acl_status,
             )
             buffer = self.get_symm_buffer_for_mega_moe(
                 control_group,

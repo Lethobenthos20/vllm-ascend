@@ -186,6 +186,8 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Replay the draft ACL graph and update its attention parameters."""
+        from vllm_ascend.worker.v2.deepep_graph_trace import trace_graph_replay
+        trace_graph_replay("draft_prefill" if self.is_draft_model_prefill else "draft_decode", desc)
         num_tokens = desc.num_tokens
         logger.info_once(
             "ACL graph replay is active for the V2 draft model (%s, logged once per phase).",

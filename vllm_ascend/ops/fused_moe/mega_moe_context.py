@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import torch
 from vllm.logger import logger
 
+from vllm_ascend.ascend_config import get_mega_moe_backend
 from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.quantization.quant_type import A5_SUPPORT_MEGA_MOE_QUANT_TYPES, QuantType
@@ -230,6 +231,11 @@ def fused_layouts(model):
 def try_share_mega_moe_buffer(main, draft, scope, allow_sharing):
     """Attach a shared window only to distinct, compatible expert layouts."""
     from vllm_ascend.ops.fused_moe.moe_utils import _get_cann_mega_moe_quant_settings
+
+    # DeepEP owns a different symmetric-buffer implementation and does not
+    # expose CANN's view-sharing ABI. Target and draft allocate independently.
+    if get_mega_moe_backend() != "cann":
+        return False
 
     # All ranks must take the same branches before calling CANN's collective factory.
     layout = tuple(main), tuple(draft), allow_sharing

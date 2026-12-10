@@ -214,6 +214,47 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
             self.assertEqual(result["w13_weight_scale"].dtype, torch.uint8)
             self.assertEqual(result["w2_weight_scale"].dtype, torch.uint8)
 
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch.npu.empty_cache")
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.load_deepep_mega_moe_ops")
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_mega_moe_backend", return_value="deepep")
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.use_cann_megamoe", return_value=True)
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
+    def test_process_weights_prepares_deepep_layouts_once(
+        self,
+        mock_vllm,
+        mock_use_megamoe,
+        mock_backend,
+        mock_loader,
+        mock_empty_cache,
+    ):
+        config = create_mock_vllm_config()
+        config.parallel_config.enable_eplb = False
+        mock_vllm.return_value = config
+        prepared_w1 = (("decode-w1", "decode-s1"), ("prefill-w1", "prefill-s1"))
+        prepared_w2 = ("w2", "s2")
+        transform = MagicMock(return_value=(prepared_w1, prepared_w2))
+        mock_loader.return_value = (object(), object(), transform)
+        layer = self._make_moe_layer()
+        layer.activation = MoEActivation.SILU
+
+        self.scheme.process_weights_after_loading(layer)
+        transform.assert_called_once()
+        l1, l2 = transform.call_args.args
+        self.assertEqual(l1[0].shape, (8, 256, 64))
+        self.assertEqual(l1[1].shape, (8, 256, 2, 2))
+        self.assertEqual(l1[1].dtype, torch.float8_e8m0fnu)
+        self.assertEqual(l2[0].shape, (8, 128, 128))
+        self.assertEqual(l2[1].shape, (8, 128, 4, 2))
+        self.assertFalse(hasattr(layer, "w13_weight"))
+        self.assertFalse(hasattr(layer, "w2_weight_scale"))
+        weights = self.scheme.get_fused_mc2_weights(layer)
+        self.assertIs(weights.w1, prepared_w1)
+        self.assertIs(weights.w2, prepared_w2)
+        mock_empty_cache.assert_called_once_with()
+
+        self.scheme.process_weights_after_loading(layer)
+        transform.assert_called_once()
+
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.use_cann_megamoe", return_value=False)
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")

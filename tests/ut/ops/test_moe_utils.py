@@ -13,6 +13,7 @@ from vllm_ascend.ops.fused_moe.moe_utils import (
     _prepare_dequant_swiglu_weight_scale,
     cumsum_group_list,
     load_cann_mega_moe_ops,
+    load_deepep_mega_moe_ops,
     select_mega_moe_activation_kwargs,
 )
 from vllm_ascend.quantization.quant_type import QuantType
@@ -79,6 +80,14 @@ class TestSwigluScaleHelpers(unittest.TestCase):
 
 
 class TestMegaMoeLoading(unittest.TestCase):
+    def test_loads_deepep_api(self):
+        module = SimpleNamespace(SymmBuffer=object(), mega_moe=object(), transform_weights_for_mega_moe=object())
+        with patch("vllm_ascend.ops.fused_moe.moe_utils.import_module", return_value=module):
+            self.assertEqual(
+                load_deepep_mega_moe_ops(),
+                (module.SymmBuffer, module.mega_moe, module.transform_weights_for_mega_moe),
+            )
+
     def test_preloads_current_comm_extension(self):
         ops = SimpleNamespace(get_symm_buffer_for_mega_moe=object(), mega_moe=object())
         comm = SimpleNamespace(comm_context_op_builder=MagicMock())

@@ -43,6 +43,38 @@ _KVPP_SUPPORTED_CONNECTORS = ("MooncakeConnectorV2", "MooncakePushConnector", "A
 _MEGA_MOE_SUPPORTED = None
 
 
+def _module_available(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except ModuleNotFoundError:
+        return False
+
+
+def get_mega_moe_backend() -> str | None:
+    """Resolve the requested MegaMoE provider without importing device code.
+
+    Keep the CANN provider as the compatibility default. The experimental
+    DeepEP provider is selected explicitly by the candidate launch so old
+    deployments do not silently change implementation when both packages are
+    installed in one image.
+    """
+    requested = os.getenv("VLLM_ASCEND_MEGAMOE_BACKEND", "cann").strip().lower()
+    if requested not in {"cann", "deepep", "auto"}:
+        raise ValueError(
+            "VLLM_ASCEND_MEGAMOE_BACKEND must be one of cann, deepep or auto; "
+            f"got {requested!r}."
+        )
+    providers = ("deepep", "cann") if requested == "auto" else (requested,)
+    modules = {
+        "deepep": "deep_ep_experimental.megamoe",
+        "cann": "cann_ops_transformer",
+    }
+    for provider in providers:
+        if _module_available(modules[provider]):
+            return provider
+    return None
+
+
 def is_mega_moe_supported() -> bool:
     """Whether the megamoe op is available at runtime.
 
@@ -53,7 +85,7 @@ def is_mega_moe_supported() -> bool:
     """
     global _MEGA_MOE_SUPPORTED
     if _MEGA_MOE_SUPPORTED is None:
-        _MEGA_MOE_SUPPORTED = importlib.util.find_spec("cann_ops_transformer") is not None
+        _MEGA_MOE_SUPPORTED = get_mega_moe_backend() is not None
     return _MEGA_MOE_SUPPORTED
 
 
@@ -803,10 +835,10 @@ class AscendConfig:
             # =2: MegaMoe with the shared expert kept separate; =3: MegaMoe
             # with the shared expert fused into the operator.
             self.megamoe_shared_expert_fusion = self.enable_fused_mc2 == 3
-            self._megamoe_supported = importlib.util.find_spec("cann_ops_transformer") is not None
+            self._megamoe_supported = get_mega_moe_backend() is not None
             if self.enable_fused_mc2 == 3 and not self._megamoe_supported:
                 logger.warning_once(
-                    "enable_fused_mc2=3 requires the cann_ops_transformer package; "
+                    "enable_fused_mc2=3 requires the selected MegaMoE provider; "
                     "MegaMoe (and its shared-expert fusion) will be disabled."
                 )
             self.enable_fused_mc2 = 1

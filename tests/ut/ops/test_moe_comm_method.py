@@ -70,6 +70,7 @@ class TestMoECommMethod(TestBase):
         comm_impl.token_dispatcher.fault_tolerance_enabled = False
         comm_impl.get_symm_buffer_for_mega_moe = MagicMock(return_value="symm_buffer")
         comm_impl.mega_moe_symm_buffer = None
+        comm_impl.mega_moe_backend = "cann"
         return comm_impl
 
     def tearDown(self):
@@ -132,6 +133,57 @@ class TestMoECommMethod(TestBase):
         self.assertEqual(call_args.kwargs["max_recv_token_num"], 1024)
         mock_warning_once.assert_called_once()
         self.assertIn("mega_moe_max_tokens", mock_warning_once.call_args.args[0])
+
+    @patch("vllm_ascend.ops.fused_moe.moe_comm_method.torch.distributed.get_world_size", return_value=8)
+    @patch("vllm_ascend.ops.fused_moe.moe_comm_method.get_mc2_group")
+    def test_deepep_mega_moe_symm_buffer_uses_public_api(self, mock_get_mc2_group, _mock_world_size):
+        mock_mc2_group = MagicMock()
+        mock_mc2_group.device_group = "mc2_group"
+        mock_get_mc2_group.return_value = mock_mc2_group
+        comm_impl = self._make_fused_mc2_comm_for_buffer_init()
+        comm_impl.mega_moe_backend = "deepep"
+
+        self.assertEqual(comm_impl._init_mega_moe_symm_buffer(is_decode_only_node=False), "symm_buffer")
+
+        comm_impl.get_symm_buffer_for_mega_moe.assert_called_once_with(
+            "mc2_group",
+            8,
+            128,
+            2,
+            16,
+            32,
+            mma_type="fp8xfp4",
+            activation="swiglu",
+            ranks_per_node=8,
+        )
+
+    def test_apply_deepep_mega_moe_uses_explicit_inputs(self):
+        captured = {}
+
+        def mega_moe(*args):
+            captured["args"] = args
+            return torch.zeros(2, 8), torch.zeros(2, dtype=torch.int32)
+
+        comm_impl = object.__new__(FusedMC2CommImpl)
+        comm_impl.mega_moe = mega_moe
+        comm_impl.mega_moe_symm_buffer = MagicMock()
+        comm_impl.token_dispatcher = object.__new__(TokenDispatcherWithMC2)
+        comm_impl.token_dispatcher.max_num_tokens_per_rank = 128
+        fused_input = MagicMock()
+        fused_input.hidden_states = torch.zeros(2, 8)
+        fused_input.topk_ids = torch.zeros(2, 2, dtype=torch.int64)
+        fused_input.topk_weights = torch.ones(2, 2, dtype=torch.bfloat16)
+        weights = MoEWeights(w1=("w1", "s1"), w2=("w2", "s2"))
+
+        out, counts = comm_impl._apply_deepep_mega_moe(fused_input, weights)
+
+        self.assertEqual(tuple(out.shape), (2, 8))
+        self.assertEqual(tuple(counts.shape), (2,))
+        self.assertEqual(captured["args"][1].dtype, torch.int32)
+        self.assertEqual(captured["args"][2].dtype, torch.float32)
+        self.assertIs(captured["args"][3], weights.w1)
+        self.assertIs(captured["args"][4], weights.w2)
+        self.assertIs(captured["args"][5], comm_impl.mega_moe_symm_buffer)
 
     def test_apply_cann_mega_moe_passes_oai_kwargs_when_supported(self):
         captured = {}

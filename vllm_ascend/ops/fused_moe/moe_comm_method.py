@@ -453,13 +453,24 @@ class FusedMC2CommImpl(MoECommMethod):
             current_device = torch.npu.current_device()
             torch.npu.set_device(current_device)
             torch.npu.current_stream()
+            # DeepEP only uses this group for rank/configuration exchange; its
+            # data plane is the native SHMEM runtime. Prefer the matching Gloo
+            # group so initialization is independent of vLLM's already-active
+            # HCCL/MC2 communicators. Standalone ProcessGroup callers and older
+            # group coordinators fall back to the device group.
+            cpu_group = getattr(mc2_group, "cpu_group", None)
+            control_group = (
+                cpu_group if isinstance(cpu_group, torch.distributed.ProcessGroup) else mc2_group.device_group
+            )
+            control_backend = "gloo" if control_group is cpu_group else "device"
             logger.info(
-                "Initializing DeepEP MegaMoE SymmBuffer on NPU device %d: world_size=%d.",
+                "Initializing DeepEP MegaMoE SymmBuffer on NPU device %d: world_size=%d, control_backend=%s.",
                 current_device,
-                torch.distributed.get_world_size(group=mc2_group.device_group),
+                torch.distributed.get_world_size(group=control_group),
+                control_backend,
             )
             buffer = self.get_symm_buffer_for_mega_moe(
-                mc2_group.device_group,
+                control_group,
                 params["num_experts"],
                 params["num_max_tokens_per_rank"],
                 params["num_topk"],
@@ -467,7 +478,7 @@ class FusedMC2CommImpl(MoECommMethod):
                 params["intermediate_hidden"],
                 mma_type="fp8xfp4",
                 activation="swiglu",
-                ranks_per_node=torch.distributed.get_world_size(group=mc2_group.device_group),
+                ranks_per_node=torch.distributed.get_world_size(group=control_group),
             )
         else:
             buffer = self.get_symm_buffer_for_mega_moe(

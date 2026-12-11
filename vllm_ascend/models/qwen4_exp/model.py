@@ -78,6 +78,8 @@ from .qsa import AscendQwen4ExpQSAAttention  # noqa: E402
 # vLLM owns Qwen4Exp PP, HC and SP control flow. Bind only the device-specific
 # collectives and operators used by that upstream implementation.
 upstream_model.sp_all_gather = sp_all_gather
+
+
 def _qwen4_exp_sp_reduce_scatter(x: torch.Tensor) -> torch.Tensor:
     """Skip the decoder TP scatter when GDN already reduced TP x PCP."""
     if get_pcp_group().world_size > 1:
@@ -116,6 +118,24 @@ def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLEL
 upstream_model.Qwen4ExpPLELayer = _build_ascend_ple
 
 
+def _configure_gdn_input_gather(layer, vllm_config: VllmConfig) -> None:
+    parallel = vllm_config.parallel_config
+    if (
+        parallel.prefill_context_parallel_size > 1
+        and parallel.tensor_parallel_size > 1
+        and layer.use_hc_sequence_parallel
+        and layer.use_sequence_parallel
+        and vllm_config.model_config.enforce_eager
+        and not parallel.use_ubatching
+        and vllm_config.lora_config is None
+    ):
+        # After construction, the decoder's HC flag only wraps attention when
+        # MoE consumes SP rows directly. GDN now accepts and returns those rows.
+        # The backbone, PLE and MoE keep their own SP settings.
+        layer.linear_attn.gather_sp_rows_over_pcp = True
+        layer.use_hc_sequence_parallel = False
+
+
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
     """Qwen4Exp backbone with Ascend-safe graph shape annotations."""
 
@@ -149,6 +169,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
             for layer in model_layers:
                 if hasattr(layer, "linear_attn"):
                     shard_gdn_heads_over_pcp(layer.linear_attn, parallel)
+                    _configure_gdn_input_gather(layer, vllm_config)
         # With max_num_seqs=1 the PLE query-start buffer has a static length of
         # two. Marking that length dynamic makes TorchDynamo reject the static
         # specialization used by PLE during FULL_DECODE_ONLY graph capture.

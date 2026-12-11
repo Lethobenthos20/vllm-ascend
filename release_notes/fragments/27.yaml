@@ -1,0 +1,7 @@
+pr: 27
+entries:
+  - category: performance
+    text: >-
+      Qwen4Exp eager prefill on Ascend A3 now uses one fewer AllGather per GDN layer
+      when tensor and prefill context parallelism are both enabled with sequence-parallel
+      HyperConnection and MoE. This applies automatically without LoRA or microbatching.

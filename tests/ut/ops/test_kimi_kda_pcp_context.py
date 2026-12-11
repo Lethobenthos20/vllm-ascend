@@ -30,6 +30,7 @@ def test_real_builder_pcp8_context_restores_and_scatters(rank, for_capture, monk
 
     with (
         patch.object(recurrent_pcp, "get_pcp_group", return_value=group),
+        patch.object(recurrent_pcp, "get_tp_group", return_value=SimpleNamespace(world_size=1)),
         patch.object(gdn_attn_builder, "get_pcp_group", return_value=group),
     ):
         builder = _make_builder(
@@ -56,6 +57,9 @@ def test_real_builder_pcp8_context_restores_and_scatters(rank, for_capture, monk
     gathered = torch.tensor([[r, r + 8 if r < 7 else -1] for r in range(8)]).float().reshape(-1, 1)
     group.all_gather = lambda x, dim: gathered
     forward = SimpleNamespace(attn_metadata={"kda": metadata})
+    # CPU tests exercise the builder's actual indices and masks without
+    # launching the device-only Triton row permutation.
+    monkeypatch.setattr(recurrent_pcp, "pcp_index_mask", lambda x, idx, valid: x[idx].masked_fill(~valid[:, None], 0))
     with (
         patch.object(recurrent_pcp, "get_pcp_group", return_value=group),
         patch.object(recurrent_pcp, "get_forward_context", return_value=forward),

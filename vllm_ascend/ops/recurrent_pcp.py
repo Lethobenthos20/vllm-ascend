@@ -116,6 +116,19 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         return self._attach_pcp(metadata, getattr(common_attn_metadata, "pcp_context", None))
 
 
+def pcp_gather_sp_tokens(hidden_states: torch.Tensor, group, pcp_size: int, metadata) -> torch.Tensor:
+    """Gather SP rows in (PCP, TP) rank order and restore request order once."""
+    gathered = group.all_gather(hidden_states.contiguous(), dim=0)
+    if metadata is None:
+        return gathered
+    local_rows = metadata.pcp_local_idx.numel()
+    if gathered.shape[0] != pcp_size * local_rows:
+        # The decoder normally trims TP padding before PCP gathers. Remove
+        # that padding from each PCP rank, not just the end of the tensor.
+        gathered = gathered.unflatten(0, (pcp_size, -1))[:, :local_rows].flatten(0, 1)
+    return pcp_index_mask(gathered, metadata.pcp_restore_idx, metadata.pcp_restore_mask)
+
+
 def pcp_gather_tokens(hidden_states: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
     """All-gather token rows and restore request order at the padded extent."""
     context = get_forward_context()

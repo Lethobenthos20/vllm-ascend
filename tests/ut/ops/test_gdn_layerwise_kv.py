@@ -121,6 +121,63 @@ def _run_gdn_forward(
     return model(hidden_states)
 
 
+def test_joint_gather_uses_existing_combined_output_scatter():
+    model = _GDNForwardWrapper()
+    model.gather_sp_rows_over_pcp = True
+    model.out_proj.pcp_group = SimpleNamespace(world_size=2)
+    model.out_proj.head_parallel_group = SimpleNamespace(world_size=4)
+    model.out_proj.can_reduce_scatter_rows = lambda n: n % 4 == 0
+    rows = torch.arange(8, dtype=torch.float32).view(4, 2)
+    local = rows[:1]
+    idx = torch.tensor([0, 3, 1, 2])
+    mask = torch.ones(4, dtype=torch.bool)
+    metadata = SimpleNamespace(pcp_scatter_idx=idx, pcp_scatter_mask=mask)
+    context = SimpleNamespace(attn_metadata={model.prefix: metadata})
+    with (
+        patch("vllm_ascend.attention.gdn.get_forward_context", return_value=context),
+        patch("vllm_ascend.attention.gdn.pcp_gather_sp_tokens", return_value=rows) as gather,
+        patch.object(
+            torch.ops.vllm,
+            "qwen_gdn_attention_core_norm_with_output",
+            side_effect=lambda qkv, b, a, z, out, *_: out.copy_(qkv.view_as(out)),
+        ),
+        patch.object(model.out_proj, "forward", return_value=(local, None)) as projection,
+        patch("vllm_ascend.attention.gdn.sp_reduce_scatter") as tp_scatter,
+    ):
+        result = model(local)
+    gather.assert_called_once_with(local, model.out_proj.head_parallel_group, 2, metadata)
+    projection.assert_called_once()
+    torch.testing.assert_close(projection.call_args.args[0], rows)
+    assert projection.call_args.kwargs == {"scatter_idx": idx, "scatter_mask": mask}
+    tp_scatter.assert_not_called()
+    assert result is local
+
+
+def test_joint_gather_returns_sp_rows_without_profile_metadata():
+    model = _GDNForwardWrapper()
+    model.gather_sp_rows_over_pcp = True
+    model.out_proj.pcp_group = SimpleNamespace(world_size=2)
+    rows = torch.arange(8, dtype=torch.float32).view(4, 2)
+    model.out_proj.head_parallel_group = SimpleNamespace(all_gather=Mock(return_value=rows))
+    local = rows[:1]
+    with (
+        patch("vllm_ascend.attention.gdn.get_forward_context", return_value=SimpleNamespace(attn_metadata=None)),
+        patch.object(torch.ops.vllm, "pcp_gather_tokens") as pcp_gather,
+        patch.object(
+            torch.ops.vllm,
+            "qwen_gdn_attention_core_norm_with_output",
+            side_effect=lambda qkv, b, a, z, out, *_: out.copy_(qkv.view_as(out)),
+        ),
+        patch.object(torch.ops.vllm, "pcp_scatter_tokens", side_effect=lambda x, *_: x[:2]),
+        patch("vllm_ascend.attention.gdn.sp_reduce_scatter", side_effect=lambda x: x[:1]) as scatter,
+    ):
+        result = model(local)
+    model.out_proj.head_parallel_group.all_gather.assert_called_once_with(local, dim=0)
+    pcp_gather.assert_not_called()
+    scatter.assert_called_once()
+    torch.testing.assert_close(result, local)
+
+
 def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
     model = _GDNForwardWrapper()
     model.out_proj.pcp_group = SimpleNamespace(world_size=2)
@@ -134,6 +191,7 @@ def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
         out.copy_(qkv.view_as(out) + 1)
 
     with (
+        patch("vllm_ascend.attention.gdn.get_forward_context", return_value=SimpleNamespace(attn_metadata=None)),
         patch.object(torch.ops.vllm, "pcp_gather_tokens", gather),
         patch.object(
             torch.ops.vllm,

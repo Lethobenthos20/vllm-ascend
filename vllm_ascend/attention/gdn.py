@@ -51,7 +51,9 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
+from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
+from vllm_ascend.ops.recurrent_pcp import pcp_gather_sp_tokens
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
@@ -572,7 +574,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         """
         pcp_group = getattr(self.out_proj, "pcp_group", None)
         metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
-        if pcp_group is not None:
+        gather_sp_rows = getattr(self, "gather_sp_rows_over_pcp", False)
+        if gather_sp_rows:
+            hidden_states = pcp_gather_sp_tokens(
+                hidden_states, self.out_proj.head_parallel_group, pcp_group.world_size, metadata
+            )
+        elif pcp_group is not None:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
         num_tokens = hidden_states.size(0)
         core_attn_out = None
@@ -711,6 +718,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             out, _ = self.out_proj(core_attn_out)
             if pcp_group is not None:
                 out = torch.ops.vllm.pcp_scatter_tokens(out, pcp_group.world_size, self.prefix)
+                if gather_sp_rows:
+                    # Without combined scatter (e.g. memory profiling), GDN
+                    # must also return the TP shard normally taken by the decoder.
+                    out = sp_reduce_scatter(out)
         if output is not None:
             output[: out.shape[0]] = out
         return out

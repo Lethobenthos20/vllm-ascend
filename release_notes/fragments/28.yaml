@@ -1,0 +1,5 @@
+pr: 28
+entries:
+  - category: performance
+    text: With `recurrent_config.enable_contiguous_pcp_rows` enabled, eligible Qwen3.8-Flash-Next prefill workloads on PCP2 and TP2 can skip token reordering within consecutive GDN layers. The option is disabled by default.
+    model: Qwen3.8-Flash-Next

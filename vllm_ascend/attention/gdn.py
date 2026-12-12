@@ -52,6 +52,7 @@ from vllm_ascend.device.hardware_profile import (
     get_current_hardware_profile,
 )
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
+from vllm_ascend.ops.recurrent_pcp import can_use_contiguous_pcp_rows
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
@@ -572,7 +573,26 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         """
         pcp_group = getattr(self.out_proj, "pcp_group", None)
         metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
-        if pcp_group is not None:
+        use_combined_scatter = (
+            pcp_group is not None
+            and getattr(metadata, "pcp_scatter_idx", None) is not None
+            and getattr(metadata, "pcp_scatter_mask", None) is not None
+            and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
+        )
+        restore_idx = None
+        if (
+            getattr(self, "fuse_pcp_restore", False)
+            and use_combined_scatter
+            and not hasattr(self, "in_proj_qkv")
+            and not self.gqa_interleaved_layout
+            and can_use_contiguous_pcp_rows(metadata)
+            and hidden_states.shape[0] * pcp_group.world_size == metadata.num_actual_tokens
+        ):
+            # Both projections are token-wise. Delay restoration until their
+            # results are unpacked, keeping HC and ReduceScatter in PCP order.
+            restore_idx = metadata.pcp_restore_idx
+            hidden_states = pcp_group.all_gather(hidden_states.contiguous(), dim=0)
+        elif pcp_group is not None:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
         num_tokens = hidden_states.size(0)
         core_attn_out = None
@@ -634,12 +654,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 dtype=hidden_states.dtype,
                 device=hidden_states.device,
             )
-            use_norm_scatter = (
-                pcp_group is not None
-                and metadata is not None
-                and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
-            )
-            if use_norm_scatter:
+            if use_combined_scatter:
                 scattered_core_attn_out = torch.empty(
                     (
                         metadata.pcp_scatter_idx.numel(),
@@ -658,6 +673,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     metadata.pcp_scatter_mask,
                     self.prefix,
                     False,
+                    restore_idx,
                 )
                 core_attn_out = scattered_core_attn_out
                 input_is_scatter_ordered = True
@@ -694,11 +710,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.head_v_dim,
         )
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
-        use_combined_scatter = (
-            pcp_group is not None
-            and metadata is not None
-            and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
-        )
         if input_is_scatter_ordered:
             out, _ = self.out_proj(core_attn_out, input_is_scatter_ordered=True)
         elif use_combined_scatter:
@@ -725,6 +736,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         norm_scatter_out: torch.Tensor | None = None,
         norm_scatter_idx: torch.Tensor | None = None,
         norm_scatter_mask: torch.Tensor | None = None,
+        z_in_scatter_order: bool = False,
     ):
         """
         Core attention computation (called by custom op).
@@ -1354,6 +1366,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 norm_scatter_mask,
                 activation=self.norm.activation,
                 out=norm_scatter_out,
+                z_in_scatter_order=z_in_scatter_order,
             )
         else:
             # Write the final gated RMSNorm result directly into the stable
@@ -1401,6 +1414,7 @@ def qwen_gdn_packed_attention_core_norm_scatter_with_output(
     scatter_mask: torch.Tensor,
     layer_name: str,
     is_prefill: bool,
+    restore_idx: torch.Tensor | None = None,
 ) -> None:
     layer = get_forward_context().no_compile_layers[layer_name]
     qkv_width = (layer.key_dim * 2 + layer.value_dim) // layer.tp_size
@@ -1411,6 +1425,7 @@ def qwen_gdn_packed_attention_core_norm_scatter_with_output(
         layer.num_v_heads // layer.tp_size,
         layer.head_v_dim,
         core_attn_out=core_attn_out,
+        restore_idx=restore_idx,
     )
     layer._forward_core(
         mixed_qkv,
@@ -1421,6 +1436,7 @@ def qwen_gdn_packed_attention_core_norm_scatter_with_output(
         norm_scatter_out=norm_scatter_out,
         norm_scatter_idx=scatter_idx,
         norm_scatter_mask=scatter_mask,
+        z_in_scatter_order=restore_idx is not None,
     )
 
 
@@ -1433,6 +1449,7 @@ def qwen_gdn_packed_attention_core_norm_scatter_with_output_fake(
     scatter_mask: torch.Tensor,
     layer_name: str,
     is_prefill: bool,
+    restore_idx: torch.Tensor | None = None,
 ) -> None:
     return None
 

@@ -507,6 +507,14 @@ class ExpertOffloadConfig:
 
 
 @config
+class RecurrentConfig:
+    """Execution options for recurrent attention."""
+
+    enable_contiguous_pcp_rows: bool = False
+    """Restore request order inside packed GDN preparation while preserving PCP ownership."""
+
+
+@config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
 
@@ -575,6 +583,9 @@ class AscendConfig:
             "ascend_warmup_config": {
                 "enable_early_kernel_warmup": false,
                 "enable_early_nz_warmup": false
+            },
+            "recurrent_config": {
+                "enable_contiguous_pcp_rows": false
             },
             "eplb_config": {
                 "load_collection_phase": "all",
@@ -734,6 +745,7 @@ class AscendConfig:
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
     ascend_fusion_config: AscendFusionConfig = dataclasses.field(default_factory=AscendFusionConfig)
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
+    recurrent_config: RecurrentConfig = dataclasses.field(default_factory=RecurrentConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)

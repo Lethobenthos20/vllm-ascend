@@ -24,6 +24,7 @@ def fused_gdn_projection_prepare_kernel(
     core_attn_out,
     mixed_qkvz,
     mixed_ba,
+    restore_idx,
     QKVZ_ROW_STRIDE: tl.constexpr,
     BA_ROW_STRIDE: tl.constexpr,
     QKV_WIDTH: tl.constexpr,
@@ -36,8 +37,11 @@ def fused_gdn_projection_prepare_kernel(
     block = tl.program_id(1)
     offsets = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
 
+    src = row
+    if restore_idx is not None:
+        src = tl.load(restore_idx + row)
     qkv_mask = offsets < QKV_WIDTH
-    qkv = tl.load(mixed_qkvz + row * QKVZ_ROW_STRIDE + offsets, mask=qkv_mask)
+    qkv = tl.load(mixed_qkvz + src * QKVZ_ROW_STRIDE + offsets, mask=qkv_mask)
     tl.store(mixed_qkv + row * QKV_WIDTH + offsets, qkv, mask=qkv_mask)
 
     core_mask = offsets < CORE_WIDTH
@@ -45,8 +49,8 @@ def fused_gdn_projection_prepare_kernel(
 
     ba_offsets = tl.arange(0, BLOCK_SIZE)
     ba_mask = (block == 0) & (ba_offsets < BA_WIDTH)
-    b_data = tl.load(mixed_ba + row * BA_ROW_STRIDE + ba_offsets, mask=ba_mask)
-    a_data = tl.load(mixed_ba + row * BA_ROW_STRIDE + BA_WIDTH + ba_offsets, mask=ba_mask)
+    b_data = tl.load(mixed_ba + src * BA_ROW_STRIDE + ba_offsets, mask=ba_mask)
+    a_data = tl.load(mixed_ba + src * BA_ROW_STRIDE + BA_WIDTH + ba_offsets, mask=ba_mask)
     tl.store(b + row * BA_WIDTH + ba_offsets, b_data, mask=ba_mask)
     tl.store(a + row * BA_WIDTH + ba_offsets, a_data, mask=ba_mask)
 
@@ -59,6 +63,7 @@ def _fused_gdn_projection_prepare_rows_kernel(
     core,
     packed,
     ba,
+    restore_idx,
     TOKENS: tl.constexpr,
     PACK_STRIDE: tl.constexpr,
     BA_STRIDE: tl.constexpr,
@@ -71,15 +76,18 @@ def _fused_gdn_projection_prepare_rows_kernel(
     row = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     feature = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     valid_row = row[:, None] < TOKENS
+    src = row
+    if restore_idx is not None:
+        src = tl.load(restore_idx + row, row < TOKENS, 0)
     qkv_mask = valid_row & (feature[None, :] < QKV_WIDTH)
-    values = tl.load(packed + row[:, None] * PACK_STRIDE + feature[None, :], qkv_mask, 0)
+    values = tl.load(packed + src[:, None] * PACK_STRIDE + feature[None, :], qkv_mask, 0)
     tl.store(qkv + row[:, None] * QKV_WIDTH + feature[None, :], values, qkv_mask)
     # Initialize all rows, including padding, just as the original kernel does.
     tl.store(core + row[:, None] * CORE_WIDTH + feature[None, :], 0.0, valid_row & (feature[None, :] < CORE_WIDTH))
     head = tl.arange(0, triton.next_power_of_2(V_HEADS))
     ba_mask = valid_row & (head[None, :] < V_HEADS) & (tl.program_id(1) == 0)
-    b_values = tl.load(ba + row[:, None] * BA_STRIDE + head[None, :], ba_mask, 0)
-    a_values = tl.load(ba + row[:, None] * BA_STRIDE + V_HEADS + head[None, :], ba_mask, 0)
+    b_values = tl.load(ba + src[:, None] * BA_STRIDE + head[None, :], ba_mask, 0)
+    a_values = tl.load(ba + src[:, None] * BA_STRIDE + V_HEADS + head[None, :], ba_mask, 0)
     tl.store(b + row[:, None] * V_HEADS + head[None, :], b_values, ba_mask)
     tl.store(a + row[:, None] * V_HEADS + head[None, :], a_values, ba_mask)
 
@@ -91,11 +99,15 @@ def fused_gdn_prepare(
     num_v_heads: int,
     head_v_dim: int,
     core_attn_out: torch.Tensor | None = None,
+    *,
+    restore_idx: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Split packed QKVZ/BA projections and zero the padded GDN output.
 
     QKV, B, and A are materialized because their consumers require dense rows.
-    Z remains a view over the packed projection. The output buffer is fully
+    With an unpadded logical-to-PCP permutation, only these three tensors are
+    restored. Z remains a view in the original packed order and must be read
+    by destination row in the paired norm-scatter. The output buffer is fully
     initialized so graph-padding rows remain deterministic when the GDN core
     only writes ``num_actual_tokens`` rows.
     """
@@ -109,6 +121,13 @@ def fused_gdn_prepare(
         raise ValueError("QKVZ projection width is inconsistent with the GDN dimensions")
 
     num_tokens = mixed_qkvz.shape[0]
+    if restore_idx is not None and (
+        restore_idx.shape != (num_tokens,)
+        or restore_idx.dtype not in (torch.int32, torch.int64)
+        or restore_idx.device != mixed_qkvz.device
+        or not restore_idx.is_contiguous()
+    ):
+        raise ValueError("GDN restore indices must be a contiguous integer vector on the projection device")
     mixed_qkv = torch.empty(
         (num_tokens, qkv_width),
         dtype=mixed_qkvz.dtype,
@@ -144,6 +163,7 @@ def fused_gdn_prepare(
                 core_attn_out,
                 mixed_qkvz,
                 mixed_ba,
+                restore_idx,
                 num_tokens,
                 mixed_qkvz.stride(0),
                 mixed_ba.stride(0),
@@ -165,6 +185,7 @@ def fused_gdn_prepare(
             core_attn_out,
             mixed_qkvz,
             mixed_ba,
+            restore_idx,
             mixed_qkvz.stride(0),
             mixed_ba.stride(0),
             qkv_width,
@@ -209,6 +230,7 @@ def _gdn_layer_norm_scatter_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
     ACTIVATION: tl.constexpr,
+    Z_IN_SCATTER_ORDER: tl.constexpr,
 ):
     """Apply gated RMSNorm while writing PCP scatter-ordered token rows."""
     dst_token = tl.program_id(0)
@@ -220,7 +242,10 @@ def _gdn_layer_norm_scatter_kernel(
     value_mask = token_valid & (head[:, None] < HEADS) & (cols[None, :] < N)
 
     x_ptrs = X + src_token[:, None] * stride_x_token + head[:, None] * stride_x_head + cols[None, :]
-    z_ptrs = Z + src_token[:, None] * stride_z_token + head[:, None] * stride_z_head + cols[None, :]
+    # The recurrent result is always logical. When preparation restored QKV/BA,
+    # its packed Z view is already in the output rank's row order.
+    z_token = dst_token if Z_IN_SCATTER_ORDER else src_token
+    z_ptrs = Z + z_token[:, None] * stride_z_token + head[:, None] * stride_z_head + cols[None, :]
     x = tl.load(x_ptrs, mask=value_mask, other=0.0).to(tl.float32)
     z = tl.load(z_ptrs, mask=value_mask, other=0.0).to(tl.float32)
     w = tl.load(W + cols, mask=cols < N, other=0.0).to(tl.float32)
@@ -250,6 +275,7 @@ def gdn_layer_norm_scatter_npu(
     *,
     activation: str = "swish",
     out: torch.Tensor | None = None,
+    z_in_scatter_order: bool = False,
 ) -> torch.Tensor:
     """Fused GDN gated RMSNorm and logical-to-PCP row permutation."""
     if x.ndim != 3 or z.ndim != 3:
@@ -258,6 +284,8 @@ def gdn_layer_norm_scatter_npu(
         raise ValueError("GDN norm-scatter input and gate head shapes must match")
     if indices.ndim != 1 or valid.ndim != 1 or indices.shape != valid.shape:
         raise ValueError("GDN norm-scatter metadata must be equal-length vectors")
+    if z_in_scatter_order and z.shape[0] != indices.numel():
+        raise ValueError("PCP-ordered GDN gates must match the scatter extent")
     if x.stride(-1) != 1 or z.stride(-1) != 1:
         raise ValueError("GDN norm-scatter feature dimensions must be contiguous")
     if weight.shape != (x.shape[-1],) or weight.stride(-1) != 1:
@@ -291,5 +319,6 @@ def gdn_layer_norm_scatter_npu(
         BLOCK_H=triton.next_power_of_2(x.shape[1]),
         BLOCK_N=triton.next_power_of_2(x.shape[-1]),
         ACTIVATION=_activation_id(activation),
+        Z_IN_SCATTER_ORDER=z_in_scatter_order,
     )
     return out

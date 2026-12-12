@@ -27,6 +27,7 @@ from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_reduce_scatter,
@@ -78,6 +79,8 @@ from .qsa import AscendQwen4ExpQSAAttention  # noqa: E402
 # vLLM owns Qwen4Exp PP, HC and SP control flow. Bind only the device-specific
 # collectives and operators used by that upstream implementation.
 upstream_model.sp_all_gather = sp_all_gather
+
+
 def _qwen4_exp_sp_reduce_scatter(x: torch.Tensor) -> torch.Tensor:
     """Skip the decoder TP scatter when GDN already reduced TP x PCP."""
     if get_pcp_group().world_size > 1:
@@ -146,9 +149,22 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
         if use_pcp:
             from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
 
+            # Only the packed GDN projections change layout. The HC and MoE
+            # shards stay in PCP order, even at PLE, DeepStack and PP boundaries.
+            fuse_pcp_restore = (
+                parallel.prefill_context_parallel_size == 2
+                and parallel.tensor_parallel_size == 2
+                and vllm_config.model_config.enforce_eager
+                and not parallel.use_ubatching
+                and vllm_config.lora_config is None
+                and get_ascend_config().recurrent_config.enable_contiguous_pcp_rows
+            )
             for layer in model_layers:
                 if hasattr(layer, "linear_attn"):
                     shard_gdn_heads_over_pcp(layer.linear_attn, parallel)
+                    layer.linear_attn.fuse_pcp_restore = (
+                        fuse_pcp_restore and layer.use_hc_sequence_parallel and layer.use_sequence_parallel
+                    )
         # With max_num_seqs=1 the PLE query-start buffer has a static length of
         # two. Marking that length dynamic makes TorchDynamo reject the static
         # specialization used by PLE during FULL_DECODE_ONLY graph capture.

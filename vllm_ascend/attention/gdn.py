@@ -52,6 +52,7 @@ from vllm_ascend.device.hardware_profile import (
     get_current_hardware_profile,
 )
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
+from vllm_ascend.ops.recurrent_pcp import can_use_contiguous_pcp_rows
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
@@ -572,11 +573,14 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         """
         pcp_group = getattr(self.out_proj, "pcp_group", None)
         metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
-        if pcp_group is not None:
+        contiguous_pcp_rows = getattr(self, "use_contiguous_pcp_rows", False) and can_use_contiguous_pcp_rows(metadata)
+        if contiguous_pcp_rows:
+            hidden_states = pcp_group.all_gather(hidden_states.contiguous(), dim=0)
+        elif pcp_group is not None:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
         num_tokens = hidden_states.size(0)
         core_attn_out = None
-        input_is_scatter_ordered = False
+        input_is_scatter_ordered = contiguous_pcp_rows
         packed_qkvz = None
         packed_ba = None
         if hasattr(self, "in_proj_qkv"):
@@ -635,7 +639,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 device=hidden_states.device,
             )
             use_norm_scatter = (
-                pcp_group is not None
+                not contiguous_pcp_rows
+                and pcp_group is not None
                 and metadata is not None
                 and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
             )

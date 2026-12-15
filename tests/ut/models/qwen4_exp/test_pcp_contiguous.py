@@ -1,68 +1,127 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.config import CUDAGraphMode
 
 from vllm_ascend.attention import gdn
-from vllm_ascend.ops.recurrent_pcp import can_use_contiguous_pcp_rows
+from vllm_ascend.attention.gdn_attn_builder import AscendGDNPCPMetadataBuilder
+from vllm_ascend.models.qwen4_exp import model
+
+
+def _metadata(restore, *, pcp=2, tp=2, local_rows=4, dummy=False, **overrides):
+    builder = object.__new__(AscendGDNPCPMetadataBuilder)
+    builder.pcp_size = pcp
+    builder.pcp_rank = 0
+    builder.head_parallel_size = pcp * tp
+    capacity = local_rows * pcp + builder.head_parallel_size
+    builder._pcp_logical_idx = torch.arange(capacity)
+    for name in ("restore", "scatter", "local"):
+        setattr(builder, f"_pcp_{name}_idx", torch.empty(capacity, dtype=torch.long))
+        setattr(builder, f"_pcp_{name}_mask", torch.empty(capacity, dtype=torch.bool))
+    restore = torch.tensor(restore, dtype=torch.long)
+    physical, logical = restore.sort()
+    context = SimpleNamespace(
+        global_batch=SimpleNamespace(num_tokens=len(restore)),
+        local_num_tokens=local_rows,
+        hidden_restore_idx=restore,
+        local_token_indices=None if dummy else logical[physical < local_rows],
+    )
+    fields = dict(num_prefills=1, num_decodes=0, num_spec_decodes=0, num_actual_tokens=len(restore))
+    return builder._attach_pcp(SimpleNamespace(**(fields | overrides)), context)
 
 
 @pytest.mark.parametrize(
-    ("overrides", "eligible"),
+    "pcp,tp,hc_sp,ubatching,lora,enabled,expected",
     [
-        ({}, True),
-        ({"num_actual_tokens": 7}, False),
-        ({"num_prefills": 2}, False),
-        ({"num_decodes": 1}, False),
-        ({"num_spec_decodes": 1}, False),
-        ({"pcp_local_idx": torch.empty(8)}, False),
-        ({"pcp_restore_idx": None}, False),
-        ({"pcp_scatter_idx": None}, False),
-        ({"pcp_scatter_idx": torch.empty(12)}, False),
-        ({"pcp_local_idx": None}, False),
+        (2, 2, True, False, None, True, True),
+        (2, 4, True, False, None, True, True),
+        (4, 2, True, False, None, True, True),
+        (2, 1, False, False, None, True, True),
+        (2, 4, False, False, None, True, False),
+        (2, 2, True, True, None, True, False),
+        (2, 2, True, False, object(), True, False),
+        (2, 2, True, False, None, False, False),
     ],
 )
-def test_contiguous_rows_require_one_unpadded_prefill(overrides, eligible):
-    fields = {
-        "num_prefills": 1,
-        "num_decodes": 0,
-        "num_spec_decodes": 0,
-        "num_actual_tokens": 8,
-        "pcp_restore_idx": torch.empty(8),
-        "pcp_scatter_idx": torch.empty(8),
-        "pcp_local_idx": torch.empty(4),
-    }
-    assert can_use_contiguous_pcp_rows(SimpleNamespace(**(fields | overrides))) is eligible
+def test_restore_uses_head_mesh_and_hc_layout(monkeypatch, pcp, tp, hc_sp, ubatching, lora, enabled, expected):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(linear_num_key_heads=16, linear_num_value_heads=48)
+        ),
+        parallel_config=SimpleNamespace(
+            use_ubatching=ubatching,
+            prefill_context_parallel_size=pcp,
+            tensor_parallel_size=tp,
+            decode_context_parallel_size=1,
+        ),
+        lora_config=lora,
+    )
+    layer = SimpleNamespace(linear_attn=SimpleNamespace(), use_hc_sequence_parallel=hc_sp, use_sequence_parallel=False)
+
+    def init_decoder(self, **kwargs):
+        torch.nn.Module.__init__(self)
+        self.layers = [layer]
+        self.start_layer, self.end_layer = 0, 1
+
+    monkeypatch.setattr(model.AscendQwen4ExpModel.__bases__[0], "__init__", init_decoder)
+    monkeypatch.setattr(gdn, "shard_gdn_heads_over_pcp", Mock())
+    cfg = SimpleNamespace(recurrent_config=SimpleNamespace(enable_contiguous_pcp_rows=enabled))
+    monkeypatch.setattr(model, "get_ascend_config", lambda: cfg)
+    model.AscendQwen4ExpModel(vllm_config=config)
+    assert layer.linear_attn.fuse_pcp_restore is expected
 
 
 @pytest.mark.parametrize(
-    "enabled, num_prefills, local_rows, fused",
-    [(True, 1, 4, True), (False, 1, 4, False), (True, 2, 4, False), (True, 1, 5, False)],
+    "restore,kwargs,expected",
+    [
+        ([0, 1, 4, 5, 6, 7, 2], {}, True),
+        ([0, 1, 4, 5, 6, 7, 2], {"tp": 4, "num_prefills": 2}, True),
+        ([0, 2, 4, 6, 7], {"pcp": 4, "local_rows": 2}, True),
+        ([0, 1, 3, 4, 5], {"local_rows": 3}, False),
+        ([0, 1], {"dummy": True}, False),
+        ([], {}, False),
+        ([0, 1], {"num_actual_tokens": 1}, False),
+        ([0, 1], {"num_prefills": 0}, False),
+        ([0, 1], {"num_decodes": 1}, False),
+        ([0, 1], {"num_spec_decodes": 1}, False),
+    ],
 )
-def test_packed_gdn_preserves_pcp_ownership(monkeypatch, enabled, num_prefills, local_rows, fused):
-    # A, D, B, C in rank order. The inverse permutation differs from the forward one.
-    scatter = torch.tensor([0, 1, 6, 7, 2, 3, 4, 5])
-    restore = scatter.argsort()
+def test_prefill_layout(restore, kwargs, expected):
+    assert _metadata(restore, **kwargs).pcp_can_fuse_restore is expected
+
+
+@pytest.mark.parametrize(
+    "enabled,num_prefills,local_rows,graph,compiling,fused",
+    [
+        (True, 1, 4, False, False, True),
+        (True, 2, 4, False, False, True),
+        (False, 1, 4, False, False, False),
+        (True, 1, 5, False, False, False),
+        (True, 1, 4, True, False, False),
+        (True, 1, 4, False, True, False),
+    ],
+)
+def test_packed_gdn_preserves_pcp_ownership(monkeypatch, enabled, num_prefills, local_rows, graph, compiling, fused):
+    # Rank 0 has a hole before the last live gate on rank 1.
+    mapping = [0, 1, 4, 5, 6, 7, 2] if num_prefills == 1 else [0, 4, 5, 1, 2, 6, 7]
+    metadata = _metadata(mapping, num_prefills=num_prefills)
+    restore = metadata.pcp_restore_idx
+    scatter = metadata.pcp_scatter_idx
+    mask = metadata.pcp_scatter_mask
+    lengths = [7] if num_prefills == 1 else [4, 3]
     logical = torch.arange(8 * 8, dtype=torch.float32).reshape(8, 8)
-    physical = logical[scatter]
-    metadata = SimpleNamespace(
-        num_prefills=num_prefills,
-        num_decodes=0,
-        num_spec_decodes=0,
-        num_actual_tokens=8,
-        pcp_local_idx=scatter[:4],
-        pcp_restore_idx=restore,
-        pcp_scatter_idx=scatter,
-        pcp_scatter_mask=torch.ones_like(scatter, dtype=torch.bool),
-    )
+    logical[-1].zero_()
+    physical = logical[scatter].masked_fill(~mask[:, None], float("nan"))
     group = SimpleNamespace(world_size=2, all_gather=Mock(return_value=physical))
     regular_gather = Mock(return_value=logical)
     out_proj = Mock(pcp_group=group, can_reduce_scatter_rows=Mock(return_value=True))
-    out_proj.side_effect = lambda x, input_is_scatter_ordered: (x.chunk(4)[1], None)
+    out_proj.side_effect = lambda x, input_is_scatter_ordered: (x, None)
     layer = SimpleNamespace(
         prefix="gdn",
         fuse_pcp_restore=enabled,
@@ -73,14 +132,19 @@ def test_packed_gdn_preserves_pcp_ownership(monkeypatch, enabled, num_prefills, 
         key_dim=8,
         value_dim=8,
         in_proj_qkvz=lambda x: (x, None),
-        in_proj_ba=lambda x: (x[:, :2], None),
+        in_proj_ba=Mock(side_effect=lambda x: (x[:, :2], None)),
         out_proj=out_proj,
     )
     context = SimpleNamespace(attn_metadata={"gdn": metadata}, no_compile_layers={"gdn": layer})
     monkeypatch.setattr(gdn, "get_forward_context", lambda: context)
-    # Run the projections serially on CPU, without NPU streams.
-    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    context.cudagraph_runtime_mode = CUDAGraphMode.FULL if graph else CUDAGraphMode.NONE
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: compiling)
+    monkeypatch.setattr(gdn, "_gdn_ba_stream", Mock())
+    monkeypatch.setattr(gdn, "npu_stream_switch", lambda _: nullcontext())
+    monkeypatch.setattr(torch.npu, "current_stream", Mock())
+    monkeypatch.setattr(torch.Tensor, "record_stream", Mock())
     monkeypatch.setattr(torch.ops.vllm, "pcp_gather_tokens", regular_gather)
+    monkeypatch.setattr(gdn, "pcp_index_mask", lambda x, idx, live: x[idx].masked_fill(~live[:, None], 0))
     monkeypatch.setattr(
         torch.ops.vllm,
         "qwen_gdn_packed_attention_core_norm_scatter_with_output",
@@ -90,21 +154,27 @@ def test_packed_gdn_preserves_pcp_ownership(monkeypatch, enabled, num_prefills, 
     def prepare(qkvz, ba, width, heads, dim, *, core_attn_out, restore_idx):
         assert restore_idx is (restore if fused else None)
         rows = restore_idx if fused else slice(None)
-        return qkvz[rows, :width], qkvz[:, width:].view(8, heads, dim), ba[rows, :1], ba[rows, 1:], core_attn_out
+        return qkvz[rows, :width], qkvz[:, width:].view(8, heads, dim), ba[:, :1], ba[:, 1:], core_attn_out
 
     def core(qkv, b, a, out, *, z, norm_scatter_out, norm_scatter_idx, norm_scatter_mask, z_in_scatter_order):
-        assert torch.equal(qkv, logical[:, :6])
-        assert torch.equal(torch.cat([b, a], dim=1), logical[:, :2])
+        assert torch.equal(qkv[:7], logical[:7, :6])
+        assert torch.equal(torch.cat([b, a], dim=1)[:7], logical[:7, :2])
         assert norm_scatter_idx is scatter and norm_scatter_mask is metadata.pcp_scatter_mask
         assert z_in_scatter_order is fused
         gates = z if z_in_scatter_order else z[scatter]
-        norm_scatter_out.copy_(qkv.cumsum(0)[scatter, :2].view_as(out) + gates)
+        recurrent = torch.cat([req.cumsum(0) for req in qkv[:7].split(lengths)])
+        norm_scatter_out.copy_((recurrent[scatter, :2].view_as(out) + gates).masked_fill(~mask[:, None, None], 0))
 
     monkeypatch.setattr(gdn, "fused_gdn_prepare", prepare)
     layer._forward_core = core
     result = gdn.AscendGatedDeltaNetAttention.forward(layer, physical[:local_rows])
-    expected = (logical.cumsum(0)[:, :2] + logical[:, 6:])[scatter]
-    assert torch.equal(result, expected.chunk(4)[1])
+    # Matching post-projection rows alone would miss row-dependent BF16 rounding.
+    assert torch.equal(layer.in_proj_ba.call_args.args[0], logical)
+    expected = logical[:, :2].cumsum(0)
+    if num_prefills == 2:
+        expected[4:] -= expected[3]
+    expected = (expected + logical[:, 6:])[scatter]
+    assert torch.equal(result, expected.masked_fill(~mask[:, None], 0))
     assert out_proj.call_args.kwargs == {"input_is_scatter_ordered": True}
     assert group.all_gather.call_count == int(fused)
     assert regular_gather.call_count == int(not fused)

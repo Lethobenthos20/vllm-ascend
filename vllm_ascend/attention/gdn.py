@@ -27,6 +27,7 @@ from fla_npu.ops.ascendc import (
     recurrent_gated_delta_rule,
 )
 from torch import nn
+from vllm.config import CUDAGraphMode
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
@@ -52,7 +53,6 @@ from vllm_ascend.device.hardware_profile import (
     get_current_hardware_profile,
 )
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
-from vllm_ascend.ops.recurrent_pcp import can_use_contiguous_pcp_rows
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
@@ -60,6 +60,7 @@ from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_veri
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare, gdn_layer_norm_scatter_npu
+from vllm_ascend.ops.triton.recurrent_pcp import pcp_index_mask
 from vllm_ascend.utils import npu_stream_switch
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
@@ -572,7 +573,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         3. Output projection
         """
         pcp_group = getattr(self.out_proj, "pcp_group", None)
-        metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
+        context = get_forward_context()
+        metadata = (context.attn_metadata or {}).get(self.prefix)
         use_combined_scatter = (
             pcp_group is not None
             and getattr(metadata, "pcp_scatter_idx", None) is not None
@@ -583,13 +585,15 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         if (
             getattr(self, "fuse_pcp_restore", False)
             and use_combined_scatter
+            and not torch.compiler.is_compiling()
+            and context.cudagraph_runtime_mode == CUDAGraphMode.NONE
             and not hasattr(self, "in_proj_qkv")
             and not self.gqa_interleaved_layout
-            and can_use_contiguous_pcp_rows(metadata)
-            and hidden_states.shape[0] * pcp_group.world_size == metadata.num_actual_tokens
+            and getattr(metadata, "pcp_can_fuse_restore", False)
+            and hidden_states.shape[0] * pcp_group.world_size == metadata.pcp_restore_idx.numel()
         ):
-            # Both projections are token-wise. Delay restoration until their
-            # results are unpacked, keeping HC and ReduceScatter in PCP order.
+            # Let QKVZ consume the gather directly while the BA stream
+            # restores its own input. HC and ReduceScatter keep PCP order.
             restore_idx = metadata.pcp_restore_idx
             hidden_states = pcp_group.all_gather(hidden_states.contiguous(), dim=0)
         elif pcp_group is not None:
@@ -621,7 +625,15 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     hidden_states.record_stream(ba_stream)
                     with npu_stream_switch(ba_stream):
                         ba_stream.wait_event(hidden_ready)
-                        packed_ba, _ = self.in_proj_ba(hidden_states)
+                        # The narrow BF16 BA projection can round differently
+                        # when rows move. Preserve its original GEMM row order.
+                        ba_input = (
+                            pcp_index_mask(hidden_states, restore_idx, metadata.pcp_restore_mask)
+                            if restore_idx is not None
+                            else hidden_states
+                        )
+                        packed_ba, _ = self.in_proj_ba(ba_input)
+                        del ba_input
                         ba_ready = ba_stream.record_event()
                     packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
                     packed_ba.record_stream(main_stream)
@@ -1359,7 +1371,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 raise ValueError("GDN norm-scatter output requires scatter indices and validity")
             gdn_layer_norm_scatter_npu(
                 recurrent_out,
-                z[:num_actual_tokens],
+                # Physical gaps can precede live gates on a later PCP rank.
+                z if z_in_scatter_order else z[:num_actual_tokens],
                 self.norm.weight.contiguous(),
                 self.norm.eps,
                 norm_scatter_idx,

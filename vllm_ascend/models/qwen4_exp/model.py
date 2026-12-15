@@ -151,19 +151,16 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
 
             # Only the packed GDN projections change layout. The HC and MoE
             # shards stay in PCP order, even at PLE, DeepStack and PP boundaries.
-            fuse_pcp_restore = (
-                parallel.prefill_context_parallel_size == 2
-                and parallel.tensor_parallel_size == 2
-                and vllm_config.model_config.enforce_eager
-                and not parallel.use_ubatching
-                and vllm_config.lora_config is None
-                and get_ascend_config().recurrent_config.enable_contiguous_pcp_rows
-            )
             for layer in model_layers:
                 if hasattr(layer, "linear_attn"):
                     shard_gdn_heads_over_pcp(layer.linear_attn, parallel)
+                    # HC consumes the combined scatter's TP shard. With TP=1
+                    # the shard already spans the local rows. MoE runs later.
                     layer.linear_attn.fuse_pcp_restore = (
-                        fuse_pcp_restore and layer.use_hc_sequence_parallel and layer.use_sequence_parallel
+                        get_ascend_config().recurrent_config.enable_contiguous_pcp_rows
+                        and not parallel.use_ubatching
+                        and vllm_config.lora_config is None
+                        and (parallel.tensor_parallel_size == 1 or layer.use_hc_sequence_parallel)
                     )
         # With max_num_seqs=1 the PLE query-start buffer has a static length of
         # two. Marking that length dynamic makes TorchDynamo reject the static

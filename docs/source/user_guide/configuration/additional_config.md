@@ -85,7 +85,7 @@ The details of each configuration option are as follows:
 
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
-| `enable_contiguous_pcp_rows` | bool | `false` | For eager Qwen4Exp prefill with PCP2 and TP2, restore request order while unpacking GDN projections. HC and MoE keep their original token shards. Requires one unpadded prefill request with token count divisible by four, packed QKVZ, HC and MoE sequence parallelism, no ubatching and no LoRA. Other inputs use the standard path. |
+| `enable_contiguous_pcp_rows` | bool | `false` | Overlap BA input restoration with the Qwen4Exp GDN QKVZ projection on eager PCP prefill steps. QKV returns to request order during unpacking. Supports multiple requests and PCP padding when gathered and scattered row counts match. GDN key and value heads must divide evenly across PCP × TP. TP > 1 requires HC sequence parallelism. Graph execution, compiled steps, LoRA, ubatching, decode and mixed batches use the standard path. |
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 

@@ -49,8 +49,8 @@ def fused_gdn_projection_prepare_kernel(
 
     ba_offsets = tl.arange(0, BLOCK_SIZE)
     ba_mask = (block == 0) & (ba_offsets < BA_WIDTH)
-    b_data = tl.load(mixed_ba + src * BA_ROW_STRIDE + ba_offsets, mask=ba_mask)
-    a_data = tl.load(mixed_ba + src * BA_ROW_STRIDE + BA_WIDTH + ba_offsets, mask=ba_mask)
+    b_data = tl.load(mixed_ba + row * BA_ROW_STRIDE + ba_offsets, mask=ba_mask)
+    a_data = tl.load(mixed_ba + row * BA_ROW_STRIDE + BA_WIDTH + ba_offsets, mask=ba_mask)
     tl.store(b + row * BA_WIDTH + ba_offsets, b_data, mask=ba_mask)
     tl.store(a + row * BA_WIDTH + ba_offsets, a_data, mask=ba_mask)
 
@@ -86,8 +86,8 @@ def _fused_gdn_projection_prepare_rows_kernel(
     tl.store(core + row[:, None] * CORE_WIDTH + feature[None, :], 0.0, valid_row & (feature[None, :] < CORE_WIDTH))
     head = tl.arange(0, triton.next_power_of_2(V_HEADS))
     ba_mask = valid_row & (head[None, :] < V_HEADS) & (tl.program_id(1) == 0)
-    b_values = tl.load(ba + src[:, None] * BA_STRIDE + head[None, :], ba_mask, 0)
-    a_values = tl.load(ba + src[:, None] * BA_STRIDE + V_HEADS + head[None, :], ba_mask, 0)
+    b_values = tl.load(ba + row[:, None] * BA_STRIDE + head[None, :], ba_mask, 0)
+    a_values = tl.load(ba + row[:, None] * BA_STRIDE + V_HEADS + head[None, :], ba_mask, 0)
     tl.store(b + row[:, None] * V_HEADS + head[None, :], b_values, ba_mask)
     tl.store(a + row[:, None] * V_HEADS + head[None, :], a_values, ba_mask)
 
@@ -105,8 +105,9 @@ def fused_gdn_prepare(
     """Split packed QKVZ/BA projections and zero the padded GDN output.
 
     QKV, B, and A are materialized because their consumers require dense rows.
-    With an unpadded logical-to-PCP permutation, only these three tensors are
-    restored. Z remains a view in the original packed order and must be read
+    BA is always projected in logical order. The optional logical-to-PCP
+    index restores QKV only. The caller must discard any padded suffix
+    before recurrence. Z remains a view in packed order and must be read
     by destination row in the paired norm-scatter. The output buffer is fully
     initialized so graph-padding rows remain deterministic when the GDN core
     only writes ``num_actual_tokens`` rows.
@@ -242,7 +243,7 @@ def _gdn_layer_norm_scatter_kernel(
     value_mask = token_valid & (head[:, None] < HEADS) & (cols[None, :] < N)
 
     x_ptrs = X + src_token[:, None] * stride_x_token + head[:, None] * stride_x_head + cols[None, :]
-    # The recurrent result is always logical. When preparation restored QKV/BA,
+    # The recurrent result is always logical. When preparation restored QKV,
     # its packed Z view is already in the output rank's row order.
     z_token = dst_token if Z_IN_SCATTER_ORDER else src_token
     z_ptrs = Z + z_token[:, None] * stride_z_token + head[:, None] * stride_z_head + cols[None, :]

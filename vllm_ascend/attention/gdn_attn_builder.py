@@ -1620,7 +1620,21 @@ class AscendGDNAttentionBackend(GDNAttentionBackend):
 
 
 class AscendGDNPCPMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNAttentionMetadataBuilder):
-    pass
+    def _attach_pcp(self, metadata, context):
+        metadata = super()._attach_pcp(metadata, context)
+        # Only the live logical prefix is consumed by recurrence. PCP holes
+        # are masked by the inverse scatter, but TP-only tail rows would have
+        # no corresponding packed gate. Decide once for all GDN layers.
+        metadata.pcp_can_fuse_restore = (
+            context is not None
+            and context.local_token_indices is not None
+            and getattr(metadata, "num_prefills", 0) > 0
+            and metadata.num_decodes == 0
+            and metadata.num_spec_decodes == 0
+            and 0 < metadata.num_actual_tokens == context.global_batch.num_tokens
+            and metadata.pcp_restore_idx.numel() == metadata.pcp_scatter_idx.numel()
+        )
+        return metadata
 
 
 class AscendGDNPCPBackend(AscendGDNAttentionBackend):

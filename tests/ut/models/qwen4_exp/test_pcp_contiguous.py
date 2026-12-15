@@ -8,10 +8,11 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.config import CUDAGraphMode
+from vllm.forward_context import ForwardContext, override_forward_context
 
 from vllm_ascend.attention import gdn
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNPCPMetadataBuilder
-from vllm_ascend.models.qwen4_exp import model
+from vllm_ascend.ops import head_parallel
 
 
 def _metadata(restore, *, pcp=2, tp=2, local_rows=4, dummy=False, **overrides):
@@ -37,44 +38,49 @@ def _metadata(restore, *, pcp=2, tp=2, local_rows=4, dummy=False, **overrides):
 
 
 @pytest.mark.parametrize(
-    "pcp,tp,hc_sp,ubatching,lora,enabled,expected",
+    "pcp,tp,reduce_results,ubatching,expected",
     [
-        (2, 2, True, False, None, True, True),
-        (2, 4, True, False, None, True, True),
-        (4, 2, True, False, None, True, True),
-        (2, 1, False, False, None, True, True),
-        (2, 4, False, False, None, True, False),
-        (2, 2, True, True, None, True, False),
-        (2, 2, True, False, object(), True, False),
-        (2, 2, True, False, None, False, False),
+        (2, 2, False, False, True),
+        (2, 4, False, False, True),
+        (4, 2, False, False, True),
+        (2, 1, True, False, True),
+        (2, 4, True, False, False),
+        (2, 2, False, True, False),
     ],
 )
-def test_restore_uses_head_mesh_and_hc_layout(monkeypatch, pcp, tp, hc_sp, ubatching, lora, enabled, expected):
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            hf_text_config=SimpleNamespace(linear_num_key_heads=16, linear_num_value_heads=48)
-        ),
-        parallel_config=SimpleNamespace(
-            use_ubatching=ubatching,
-            prefill_context_parallel_size=pcp,
-            tensor_parallel_size=tp,
-            decode_context_parallel_size=1,
-        ),
-        lora_config=lora,
+def test_shard_gdn_enables_pcp_restore_by_default(monkeypatch, pcp, tp, reduce_results, ubatching, expected):
+    from vllm.model_executor.layers.mamba import mamba_mixer2
+
+    parallel = SimpleNamespace(
+        prefill_context_parallel_size=pcp,
+        tensor_parallel_size=tp,
+        use_ubatching=ubatching,
     )
-    layer = SimpleNamespace(linear_attn=SimpleNamespace(), use_hc_sequence_parallel=hc_sp, use_sequence_parallel=False)
+    layer = SimpleNamespace(
+        prefix="gdn",
+        hidden_size=16,
+        key_dim=8,
+        value_dim=16,
+        conv_kernel_size=4,
+        num_v_heads=8,
+        quant_config=None,
+        dt_bias=torch.zeros(8),
+        A_log=torch.zeros(8),
+        out_proj=SimpleNamespace(reduce_results=reduce_results),
+    )
 
-    def init_decoder(self, **kwargs):
-        torch.nn.Module.__init__(self)
-        self.layers = [layer]
-        self.start_layer, self.end_layer = 0, 1
+    def fake_linear(*args, **kwargs):
+        return SimpleNamespace(weight=SimpleNamespace(data=torch.empty(1, 1)), reduce_results=reduce_results)
 
-    monkeypatch.setattr(model.AscendQwen4ExpModel.__bases__[0], "__init__", init_decoder)
-    monkeypatch.setattr(gdn, "shard_gdn_heads_over_pcp", Mock())
-    cfg = SimpleNamespace(recurrent_config=SimpleNamespace(enable_contiguous_pcp_rows=enabled))
-    monkeypatch.setattr(model, "get_ascend_config", lambda: cfg)
-    model.AscendQwen4ExpModel(vllm_config=config)
-    assert layer.linear_attn.fuse_pcp_restore is expected
+    monkeypatch.setattr(head_parallel, "get_head_parallel_size", lambda _: tp * pcp)
+    monkeypatch.setattr(head_parallel, "get_head_parallel_rank", lambda: 0)
+    for name in ("HeadParallelColumnLinear", "HeadParallelMergedColumnLinear", "HeadParallelRowLinear"):
+        monkeypatch.setattr(head_parallel, name, fake_linear)
+    monkeypatch.setattr(mamba_mixer2, "mamba_v2_sharded_weight_loader", lambda *args: Mock())
+    monkeypatch.setattr(gdn, "initialize_packed_conv_weight", Mock())
+
+    gdn.shard_gdn_heads_over_pcp(layer, parallel)
+    assert layer.fuse_pcp_restore is expected
 
 
 @pytest.mark.parametrize(
@@ -97,17 +103,20 @@ def test_prefill_layout(restore, kwargs, expected):
 
 
 @pytest.mark.parametrize(
-    "enabled,num_prefills,local_rows,graph,compiling,fused",
+    "enabled,num_prefills,local_rows,graph,compiling,lora,fused",
     [
-        (True, 1, 4, False, False, True),
-        (True, 2, 4, False, False, True),
-        (False, 1, 4, False, False, False),
-        (True, 1, 5, False, False, False),
-        (True, 1, 4, True, False, False),
-        (True, 1, 4, False, True, False),
+        (True, 1, 4, False, False, False, True),
+        (True, 2, 4, False, False, False, True),
+        (False, 1, 4, False, False, False, False),
+        (True, 1, 5, False, False, False, False),
+        (True, 1, 4, True, False, False, False),
+        (True, 1, 4, False, True, False, False),
+        (True, 1, 4, False, False, True, False),
     ],
 )
-def test_packed_gdn_preserves_pcp_ownership(monkeypatch, enabled, num_prefills, local_rows, graph, compiling, fused):
+def test_packed_gdn_preserves_pcp_ownership(
+    monkeypatch, enabled, num_prefills, local_rows, graph, compiling, lora, fused
+):
     # Rank 0 has a hole before the last live gate on rank 1.
     mapping = [0, 1, 4, 5, 6, 7, 2] if num_prefills == 1 else [0, 4, 5, 1, 2, 6, 7]
     metadata = _metadata(mapping, num_prefills=num_prefills)
@@ -122,6 +131,15 @@ def test_packed_gdn_preserves_pcp_ownership(monkeypatch, enabled, num_prefills, 
     regular_gather = Mock(return_value=logical)
     out_proj = Mock(pcp_group=group, can_reduce_scatter_rows=Mock(return_value=True))
     out_proj.side_effect = lambda x, input_is_scatter_ordered: (x, None)
+
+    class _Proj:
+        def __call__(self, x):
+            return x, None
+
+    qkvz_proj = _Proj()
+    if lora:
+        qkvz_proj.base_layer = torch.nn.Identity()
+
     layer = SimpleNamespace(
         prefix="gdn",
         fuse_pcp_restore=enabled,
@@ -131,13 +149,16 @@ def test_packed_gdn_preserves_pcp_ownership(monkeypatch, enabled, num_prefills, 
         head_v_dim=2,
         key_dim=8,
         value_dim=8,
-        in_proj_qkvz=lambda x: (x, None),
+        in_proj_qkvz=qkvz_proj,
         in_proj_ba=Mock(side_effect=lambda x: (x[:, :2], None)),
         out_proj=out_proj,
     )
-    context = SimpleNamespace(attn_metadata={"gdn": metadata}, no_compile_layers={"gdn": layer})
-    monkeypatch.setattr(gdn, "get_forward_context", lambda: context)
-    context.cudagraph_runtime_mode = CUDAGraphMode.FULL if graph else CUDAGraphMode.NONE
+    context = ForwardContext(
+        no_compile_layers={"gdn": layer},
+        attn_metadata={"gdn": metadata},
+        slot_mapping={},
+        cudagraph_runtime_mode=CUDAGraphMode.FULL if graph else CUDAGraphMode.NONE,
+    )
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: compiling)
     monkeypatch.setattr(gdn, "_gdn_ba_stream", Mock())
     monkeypatch.setattr(gdn, "npu_stream_switch", lambda _: nullcontext())
@@ -167,7 +188,8 @@ def test_packed_gdn_preserves_pcp_ownership(monkeypatch, enabled, num_prefills, 
 
     monkeypatch.setattr(gdn, "fused_gdn_prepare", prepare)
     layer._forward_core = core
-    result = gdn.AscendGatedDeltaNetAttention.forward(layer, physical[:local_rows])
+    with override_forward_context(context):
+        result = gdn.AscendGatedDeltaNetAttention.forward(layer, physical[:local_rows])
     # Matching post-projection rows alone would miss row-dependent BF16 rounding.
     assert torch.equal(layer.in_proj_ba.call_args.args[0], logical)
     expected = logical[:, :2].cumsum(0)
@@ -178,3 +200,67 @@ def test_packed_gdn_preserves_pcp_ownership(monkeypatch, enabled, num_prefills, 
     assert out_proj.call_args.kwargs == {"input_is_scatter_ordered": True}
     assert group.all_gather.call_count == int(fused)
     assert regular_gather.call_count == int(not fused)
+
+
+@pytest.mark.parametrize("local_rows", [1, 3, 5])
+def test_unaligned_decode_skips_combined_scatter(monkeypatch, local_rows):
+    """Unaligned decode rows (restore_idx != scatter_idx) must not use combined ReduceScatter."""
+    total = local_rows * 2
+    metadata = _metadata(
+        list(range(total)),
+        pcp=2,
+        tp=2,
+        local_rows=local_rows,
+        num_prefills=0,
+        num_decodes=total,
+    )
+    assert metadata.pcp_restore_idx.numel() == total
+    assert metadata.pcp_scatter_idx.numel() > total
+
+    logical = torch.arange(total * 8, dtype=torch.float32).reshape(total, 8)
+    group = SimpleNamespace(world_size=2, all_gather=Mock())
+    out_proj = Mock(pcp_group=group, can_reduce_scatter_rows=Mock(return_value=True))
+    out_proj.side_effect = lambda x, **kwargs: (x, None)
+    layer = SimpleNamespace(
+        prefix="gdn",
+        fuse_pcp_restore=True,
+        gqa_interleaved_layout=False,
+        num_v_heads=4,
+        tp_size=4,
+        head_v_dim=2,
+        key_dim=8,
+        value_dim=8,
+        in_proj_qkvz=lambda x: (x, None),
+        in_proj_ba=lambda x: (x[:, :2], None),
+        out_proj=out_proj,
+    )
+    context = ForwardContext(
+        no_compile_layers={"gdn": layer},
+        attn_metadata={"gdn": metadata},
+        slot_mapping={},
+        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+    )
+    monkeypatch.setattr(gdn, "_gdn_ba_stream", Mock())
+    monkeypatch.setattr(gdn, "npu_stream_switch", lambda _: nullcontext())
+    monkeypatch.setattr(torch.npu, "current_stream", Mock())
+    monkeypatch.setattr(torch.Tensor, "record_stream", Mock())
+    monkeypatch.setattr(torch.ops.vllm, "pcp_gather_tokens", Mock(return_value=logical))
+    monkeypatch.setattr(
+        torch.ops.vllm,
+        "qwen_gdn_packed_attention_core_norm_scatter_with_output",
+        Mock(side_effect=AssertionError("combined scatter must not run when scatter_idx has TP tail padding")),
+    )
+    monkeypatch.setattr(
+        torch.ops.vllm,
+        "qwen_gdn_packed_attention_core_norm_with_output",
+        lambda qkvz, ba, out, prefix, is_prefill: out.copy_(qkvz[:, :2].view_as(out)),
+    )
+    scatter_tokens = Mock(side_effect=lambda x, pcp_size, prefix: x[:local_rows])
+    monkeypatch.setattr(torch.ops.vllm, "pcp_scatter_tokens", scatter_tokens)
+
+    with override_forward_context(context):
+        result = gdn.AscendGatedDeltaNetAttention.forward(layer, logical[:local_rows])
+
+    assert out_proj.call_args.kwargs == {}
+    scatter_tokens.assert_called_once()
+    assert torch.equal(result, logical[:local_rows, :2])

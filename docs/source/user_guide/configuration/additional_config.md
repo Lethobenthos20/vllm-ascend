@@ -40,7 +40,6 @@ The following table lists additional configuration options available in vLLM Asc
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
-| `recurrent_config`                  | dict | `{}`    | Configuration options for recurrent attention execution. |
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950 DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
 | `scheduler_config`                  | dict | `{}`    | Configuration options for Ascend scheduler extensions, including balance scheduling, recompute scheduling, DyntraLB, ShortRequestFirst, and dynamic chunked pipeline parallel. |
@@ -80,12 +79,6 @@ The following table lists additional configuration options available in vLLM Asc
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 
 The details of each configuration option are as follows:
-
-**`recurrent_config`**
-
-| Name | Type | Default | Description |
-| --- | --- | --- | --- |
-| `enable_contiguous_pcp_rows` | bool | `false` | Overlap BA input restoration with the Qwen4Exp GDN QKVZ projection on eager PCP prefill steps. QKV returns to request order during unpacking. Supports multiple requests and PCP padding when gathered and scattered row counts match. GDN key and value heads must divide evenly across PCP × TP. TP > 1 requires HC sequence parallelism. Graph execution, compiled steps, LoRA, ubatching, decode and mixed batches use the standard path. |
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 

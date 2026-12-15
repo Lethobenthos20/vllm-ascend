@@ -134,9 +134,6 @@ def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
         out.copy_(qkv.view_as(out) + 1)
 
     with (
-        override_forward_context(
-            ForwardContext(no_compile_layers={model.prefix: model}, attn_metadata={}, slot_mapping={})
-        ),
         patch.object(torch.ops.vllm, "pcp_gather_tokens", gather),
         patch.object(
             torch.ops.vllm,

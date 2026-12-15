@@ -29,7 +29,7 @@ from fla_npu.ops.ascendc import (
 from torch import nn
 from vllm.config import CUDAGraphMode
 from vllm.distributed import get_pcp_group
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
 from vllm.model_executor.utils import replace_parameter
@@ -240,14 +240,19 @@ def shard_gdn_heads_over_pcp(layer: nn.Module, parallel_config) -> None:
         param = nn.Parameter(getattr(layer, name).new_empty(local_heads))
         param.weight_loader = loader
         setattr(layer, name, param)
+    reduce_results = layer.out_proj.reduce_results
     layer.out_proj = HeadParallelRowLinear(
         layer.value_dim,
         layer.hidden_size,
         bias=False,
         input_is_parallel=True,
-        reduce_results=layer.out_proj.reduce_results,
+        reduce_results=reduce_results,
         quant_config=layer.quant_config,
         prefix=f"{prefix}.out_proj",
+    )
+    # Enabled by default whenever PCP is active on eligible Qwen4Exp GDN layers.
+    layer.fuse_pcp_restore = not getattr(parallel_config, "use_ubatching", False) and (
+        parallel_config.tensor_parallel_size == 1 or not reduce_results
     )
 
 
@@ -573,28 +578,36 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         3. Output projection
         """
         pcp_group = getattr(self.out_proj, "pcp_group", None)
-        context = get_forward_context()
-        metadata = (context.attn_metadata or {}).get(self.prefix)
+        context = get_forward_context() if pcp_group is not None and is_forward_context_available() else None
+        metadata = (context.attn_metadata or {}).get(self.prefix) if context is not None else None
+        pcp_scatter_idx = getattr(metadata, "pcp_scatter_idx", None)
+        pcp_restore_idx = getattr(metadata, "pcp_restore_idx", None)
         use_combined_scatter = (
             pcp_group is not None
-            and getattr(metadata, "pcp_scatter_idx", None) is not None
+            and pcp_scatter_idx is not None
+            and pcp_restore_idx is not None
             and getattr(metadata, "pcp_scatter_mask", None) is not None
-            and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
+            and pcp_restore_idx.numel() == pcp_scatter_idx.numel()
+            and self.out_proj.can_reduce_scatter_rows(pcp_scatter_idx.numel())
         )
         restore_idx = None
         if (
             getattr(self, "fuse_pcp_restore", False)
             and use_combined_scatter
+            and context is not None
             and not torch.compiler.is_compiling()
             and context.cudagraph_runtime_mode == CUDAGraphMode.NONE
             and not hasattr(self, "in_proj_qkv")
             and not self.gqa_interleaved_layout
+            and not any(
+                isinstance(getattr(proj, "base_layer", None), nn.Module)
+                for proj in (self.in_proj_qkvz, self.in_proj_ba, self.out_proj)
+            )
             and getattr(metadata, "pcp_can_fuse_restore", False)
-            and hidden_states.shape[0] * pcp_group.world_size == metadata.pcp_restore_idx.numel()
+            and hidden_states.shape[0] * pcp_group.world_size == pcp_restore_idx.numel()
         ):
-            # Let QKVZ consume the gather directly while the BA stream
-            # restores its own input. HC and ReduceScatter keep PCP order.
-            restore_idx = metadata.pcp_restore_idx
+            # Feed AllGather directly to QKVZ while the BA stream restores its input.
+            restore_idx = pcp_restore_idx
             hidden_states = pcp_group.all_gather(hidden_states.contiguous(), dim=0)
         elif pcp_group is not None:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)

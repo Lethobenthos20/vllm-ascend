@@ -1620,7 +1620,32 @@ class AscendGDNAttentionBackend(GDNAttentionBackend):
 
 
 class AscendGDNPCPMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNAttentionMetadataBuilder):
-    pass
+    def _attach_pcp(self, metadata, context):
+        metadata = super()._attach_pcp(metadata, context)
+        # Share the pure prefill and row alignment checks across GDN layers.
+        metadata.pcp_can_fuse_restore = (
+            context is not None
+            and context.local_token_indices is not None
+            and getattr(metadata, "num_prefills", 0) > 0
+            and metadata.num_decodes == 0
+            and metadata.num_spec_decodes == 0
+            and 0 < metadata.num_actual_tokens == context.global_batch.num_tokens
+            and metadata.pcp_restore_idx.numel() == metadata.pcp_scatter_idx.numel()
+        )
+        # PCPManager partitions a single unpadded prefill into two contiguous
+        # chunks per rank. Every projection tile must fit within one chunk.
+        metadata.pcp_has_full_chunks = (
+            metadata.pcp_can_fuse_restore
+            and self.pcp_size == 2
+            and self.head_parallel_size == 4
+            and metadata.num_prefills == 1
+            and getattr(context.global_batch, "num_reqs", None) == 1
+            and metadata.num_actual_tokens == metadata.pcp_restore_idx.numel()
+            and context.hidden_restore_idx.numel() >= metadata.num_actual_tokens
+            and metadata.num_actual_tokens % (2 * self.pcp_size) == 0
+            and context.local_token_indices.numel() == context.local_num_tokens
+        )
+        return metadata
 
 
 class AscendGDNPCPBackend(AscendGDNAttentionBackend):

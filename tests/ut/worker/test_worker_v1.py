@@ -1804,6 +1804,40 @@ class TestNPUWorker(TestBase):
 
             self.assertIn("Sleep mode can only be", str(cm.exception))
 
+    @patch("vllm_ascend.worker.worker.torch_npu._npu_matmul_add_fp32")
+    @patch("vllm_ascend.worker.worker.torch_npu._npu_reshape_and_cache", create=True)
+    @patch("vllm_ascend.worker.worker.get_ascend_device_type", return_value=AscendDeviceType.A3)
+    def test_atb_warmup_uses_cache_without_atomic_matmul(self, device_type, cache, matmul_add):
+        parallel = SimpleNamespace(prefill_context_parallel_size=2, tensor_parallel_size=2)
+        worker = SimpleNamespace(device=torch.device("cpu"), parallel_config=parallel)
+        module = importlib.import_module("vllm_ascend.worker.worker")
+        module.NPUWorker._warm_up_atb(worker)
+
+        matmul_add.assert_not_called()
+        cache.assert_called_once()
+        args = cache.call_args.kwargs
+        for name in ("key", "value"):
+            self.assertEqual(args[name].shape, (1, 1, 128))
+            self.assertEqual(args[name].dtype, torch.float16)
+            self.assertEqual(args[name + "_cache"].shape, (1, 128, 1, 128))
+            self.assertEqual(args[name + "_cache"].device, worker.device)
+        self.assertEqual(args["slot_indices"].dtype, torch.int32)
+        self.assertEqual(args["slot_indices"].tolist(), [0])
+
+    @patch("vllm_ascend.worker.worker.torch_npu._npu_matmul_add_fp32")
+    @patch("vllm_ascend.worker.worker.torch_npu._npu_reshape_and_cache", create=True)
+    @patch("vllm_ascend.worker.worker.get_ascend_device_type")
+    def test_atb_warmup_keeps_other_layouts(self, device_type, cache, matmul_add):
+        module = importlib.import_module("vllm_ascend.worker.worker")
+        for device, pcp, tp in ((AscendDeviceType.A2, 2, 2), (AscendDeviceType.A3, 1, 2), (AscendDeviceType.A3, 2, 4)):
+            device_type.return_value = device
+            parallel = SimpleNamespace(prefill_context_parallel_size=pcp, tensor_parallel_size=tp)
+            with patch.object(torch.Tensor, "npu", lambda x: x, create=True):
+                module.NPUWorker._warm_up_atb(SimpleNamespace(parallel_config=parallel))
+            matmul_add.assert_called_once()
+            matmul_add.reset_mock()
+        cache.assert_not_called()
+
     @patch("vllm_ascend.worker.worker.set_random_seed")
     @patch("vllm_ascend.worker.worker.get_current_hardware_profile")
     @patch("vllm_ascend.worker.worker.get_ascend_config")

@@ -28,7 +28,7 @@ def _metadata(restore, *, pcp=2, tp=2, local_rows=4, dummy=False, **overrides):
     restore = torch.tensor(restore, dtype=torch.long)
     physical, logical = restore.sort()
     context = SimpleNamespace(
-        global_batch=SimpleNamespace(num_tokens=len(restore)),
+        global_batch=SimpleNamespace(num_tokens=len(restore), num_reqs=overrides.get("num_prefills", 1)),
         local_num_tokens=local_rows,
         hidden_restore_idx=restore,
         local_token_indices=None if dummy else logical[physical < local_rows],
@@ -103,6 +103,25 @@ def test_prefill_layout(restore, kwargs, expected):
 
 
 @pytest.mark.parametrize(
+    "overrides,expected",
+    [
+        ({}, True),
+        ({"num_prefills": 2}, False),
+        ({"num_decodes": 1}, False),
+        ({"num_spec_decodes": 1}, False),
+        ({"dummy": True}, False),
+        ({"tp": 4}, False),
+        ({"pcp": 4, "local_rows": 960}, False),
+        ({"local_rows": 1922}, False),
+    ],
+)
+def test_full_pcp_chunks(overrides, expected):
+    rows = torch.arange(3840).view(4, -1)[[0, 2, 3, 1]].flatten()
+    kwargs = {"local_rows": 1920, **overrides}
+    assert _metadata(rows.tolist(), **kwargs).pcp_has_full_chunks is expected
+
+
+@pytest.mark.parametrize(
     "enabled,num_prefills,local_rows,graph,compiling,lora,fused",
     [
         (True, 1, 4, False, False, False, True),
@@ -120,7 +139,6 @@ def test_packed_gdn_preserves_pcp_ownership(
     # Rank 0 has a hole before the last live gate on rank 1.
     mapping = [0, 1, 4, 5, 6, 7, 2] if num_prefills == 1 else [0, 4, 5, 1, 2, 6, 7]
     metadata = _metadata(mapping, num_prefills=num_prefills)
-    restore = metadata.pcp_restore_idx
     scatter = metadata.pcp_scatter_idx
     mask = metadata.pcp_scatter_mask
     lengths = [7] if num_prefills == 1 else [4, 3]
@@ -165,24 +183,24 @@ def test_packed_gdn_preserves_pcp_ownership(
     monkeypatch.setattr(torch.npu, "current_stream", Mock())
     monkeypatch.setattr(torch.Tensor, "record_stream", Mock())
     monkeypatch.setattr(torch.ops.vllm, "pcp_gather_tokens", regular_gather)
-    monkeypatch.setattr(gdn, "pcp_index_mask", lambda x, idx, live: x[idx].masked_fill(~live[:, None], 0))
+    monkeypatch.setattr(gdn, "restore_gdn_input", lambda x, idx, live: x[idx].masked_fill(~live[:, None], 0))
     monkeypatch.setattr(
         torch.ops.vllm,
         "qwen_gdn_packed_attention_core_norm_scatter_with_output",
         gdn.qwen_gdn_packed_attention_core_norm_scatter_with_output,
     )
 
-    def prepare(qkvz, ba, width, heads, dim, *, core_attn_out, restore_idx):
-        assert restore_idx is (restore if fused else None)
-        rows = restore_idx if fused else slice(None)
-        return qkvz[rows, :width], qkvz[:, width:].view(8, heads, dim), ba[:, :1], ba[:, 1:], core_attn_out
+    def prepare(qkvz, ba, width, heads, dim, *, core_attn_out, tile_prefill):
+        assert tile_prefill is fused
+        assert torch.equal(qkvz, logical)
+        return qkvz[:, :width], qkvz[:, width:].view(8, heads, dim), ba[:, :1], ba[:, 1:], core_attn_out
 
-    def core(qkv, b, a, out, *, z, norm_scatter_out, norm_scatter_idx, norm_scatter_mask, z_in_scatter_order):
+    def core(qkv, b, a, out, *, z, norm_scatter_out, norm_scatter_idx, norm_scatter_mask, tile_prefill):
+        assert tile_prefill is fused
         assert torch.equal(qkv[:7], logical[:7, :6])
         assert torch.equal(torch.cat([b, a], dim=1)[:7], logical[:7, :2])
         assert norm_scatter_idx is scatter and norm_scatter_mask is metadata.pcp_scatter_mask
-        assert z_in_scatter_order is fused
-        gates = z if z_in_scatter_order else z[scatter]
+        gates = z[scatter]
         recurrent = torch.cat([req.cumsum(0) for req in qkv[:7].split(lengths)])
         norm_scatter_out.copy_((recurrent[scatter, :2].view_as(out) + gates).masked_fill(~mask[:, None, None], 0))
 
@@ -200,6 +218,88 @@ def test_packed_gdn_preserves_pcp_ownership(
     assert out_proj.call_args.kwargs == {"input_is_scatter_ordered": True}
     assert group.all_gather.call_count == int(fused)
     assert regular_gather.call_count == int(not fused)
+
+
+@pytest.mark.parametrize("fallback", [None, "bias", "quantized", "gather", "unsupported"])
+def test_pcp_direct_projection_chooses_both_branches(monkeypatch, fallback):
+    metadata = _metadata([0, 1, 4, 5, 6, 7, 2, 3])
+    physical = torch.arange(64, dtype=torch.bfloat16).reshape(8, 8)
+    logical = physical[metadata.pcp_restore_idx]
+    group = SimpleNamespace(world_size=2, all_gather=Mock(return_value=physical))
+    out_proj = Mock(pcp_group=group, can_reduce_scatter_rows=Mock(return_value=True))
+    out_proj.side_effect = lambda x, input_is_scatter_ordered: (x, None)
+
+    def projection(width):
+        proj = Mock(weight=torch.empty(width, 8), bias=None, gather_output=False)
+        proj.quant_method = Mock(spec=gdn.UnquantizedLinearMethod)
+        proj.side_effect = lambda x: (x[:, :width], None)
+        return proj
+
+    qkvz, ba = projection(8), projection(2)
+    if fallback == "bias":
+        ba.bias = torch.ones(2)
+    if fallback == "quantized":
+        qkvz.quant_method = object()
+    if fallback == "gather":
+        qkvz.gather_output = True
+    layer = SimpleNamespace(
+        prefix="gdn",
+        fuse_pcp_restore=True,
+        gqa_interleaved_layout=False,
+        num_v_heads=4,
+        tp_size=4,
+        head_v_dim=2,
+        in_proj_qkvz=qkvz,
+        in_proj_ba=ba,
+        out_proj=out_proj,
+    )
+    context = ForwardContext(
+        no_compile_layers={"gdn": layer},
+        attn_metadata={"gdn": metadata},
+        slot_mapping={},
+        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+    )
+
+    def direct(x, weight, idx, *, split_qkvz=False):
+        assert x is physical and idx is metadata.pcp_restore_idx
+        if split_qkvz:
+            assert weight is qkvz.weight
+            return x[idx, :6], x[idx, 6:].view(-1, 1, 2)
+        assert weight is ba.weight
+        return x[idx, : weight.shape[0]]
+
+    def check_core(q, b, out, scattered, *args):
+        if fallback:
+            assert args[-1] is None
+            assert torch.equal(q, logical)
+        else:
+            assert torch.equal(q, logical[:, :6])
+            assert torch.equal(args[-1], logical[:, 6:].view(-1, 1, 2))
+        assert torch.equal(b, logical[:, :2])
+        scattered.zero_()
+
+    fused = Mock(side_effect=direct)
+    restore = Mock(return_value=logical)
+    monkeypatch.setattr(gdn, "_gdn_ba_stream", Mock())
+    monkeypatch.setattr(gdn, "npu_stream_switch", lambda _: nullcontext())
+    monkeypatch.setattr(torch.npu, "current_stream", Mock())
+    monkeypatch.setattr(torch.Tensor, "record_stream", Mock())
+    monkeypatch.setattr(gdn, "restore_gdn_input", restore)
+    monkeypatch.setattr(gdn, "supports_gdn_pcp_projection", Mock(return_value=fallback != "unsupported"))
+    monkeypatch.setattr(gdn, "gdn_pcp_projection", fused)
+    monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_scatter_with_output", check_core)
+    with override_forward_context(context):
+        gdn.AscendGatedDeltaNetAttention.forward(layer, physical[:4])
+    group.all_gather.assert_called_once()
+    if fallback:
+        restore.assert_called_once()
+        fused.assert_not_called()
+        assert qkvz.call_args.args[0] is ba.call_args.args[0] is logical
+    else:
+        restore.assert_not_called()
+        assert fused.call_count == 2
+        ba.assert_not_called()
+        qkvz.assert_not_called()
 
 
 @pytest.mark.parametrize("local_rows", [1, 3, 5])

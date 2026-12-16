@@ -1,5 +1,5 @@
 pr: 29
 entries:
   - category: performance
-    text: Eligible Qwen4Exp PCP prefill batches now overlap BA input restoration with the GDN QKVZ projection by default whenever PCP is enabled, and guard combined ReduceScatter when decode extents require extra TP padding.
-    model: Qwen3.8-Flash-Next
+    text: Qwen4Exp BF16 prefill on Ascend A3 avoids two 15 MiB intermediate copies per GDN layer and rank for unpadded 3840-token chunks with one request, PCP2, TP2 and eager execution. Other eligible prefills use tiled input restoration. Decode batches requiring extra TP padding use separate reductions to avoid incorrect output.
+    model: Qwen4Exp

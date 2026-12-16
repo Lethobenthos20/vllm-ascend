@@ -121,9 +121,11 @@ from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, allows_dcp_kv_interleave_auto_resolution
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 from vllm_ascend.utils import (
+    AscendDeviceType,
     check_ascend_device_type,
     enable_custom_op,
     enable_sp,
+    get_ascend_device_type,
     register_ascend_customop,
     register_ascend_fla_customop,
     register_device_print,
@@ -1166,8 +1168,7 @@ class NPUWorker(GPUWorker):
             if suggested_to_requested > 0:
                 maybe_save_startup_plan(self, suggested_to_requested)
 
-        # Call ATB matmul to warm up; otherwise, the first operation (ReshapeAndCache)
-        # may cause performance degradation at runtime.
+        # Warm ATB to avoid first-use overhead in ReshapeAndCache.
         if get_current_hardware_profile().supports(HardwareCapability.ATB_WARMUP):
             self._warm_up_atb()
         # Keep thread affinity after warmup and capture. Engram HOST_UVA tables
@@ -1199,10 +1200,29 @@ class NPUWorker(GPUWorker):
         )
 
     def _warm_up_atb(self):
-        x = torch.rand((2, 4), dtype=torch.float16).npu()
-        weight = torch.rand((2, 4), dtype=torch.float16).npu()
-        c = torch.rand((4, 4), dtype=torch.float32).npu()
-        torch_npu._npu_matmul_add_fp32(x, weight, c)
+        if (
+            self.parallel_config.prefill_context_parallel_size != 2
+            or self.parallel_config.tensor_parallel_size != 2
+            or get_ascend_device_type() != AscendDeviceType.A3
+        ):
+            x = torch.rand((2, 4), dtype=torch.float16).npu()
+            weight = torch.rand((2, 4), dtype=torch.float16).npu()
+            c = torch.rand((4, 4), dtype=torch.float32).npu()
+            torch_npu._npu_matmul_add_fp32(x, weight, c)
+            return
+
+        # ATB MatmulAdd can leave FP32 atomic addition enabled on A3 Cube
+        # cores, corrupting stores from subsequent Triton projections.
+        block_size = 128
+        head_dim = 128
+        key = torch.zeros((1, 1, head_dim), device=self.device, dtype=torch.float16)
+        value = torch.zeros_like(key)
+        key_cache = key.new_empty((1, block_size, 1, head_dim))
+        value_cache = torch.empty_like(key_cache)
+        slots = torch.zeros(1, device=self.device, dtype=torch.int32)
+        torch_npu._npu_reshape_and_cache(
+            key=key, value=value, key_cache=key_cache, value_cache=value_cache, slot_indices=slots
+        )
 
     def get_kv_connector_handshake_metadata(
         self,

@@ -73,18 +73,22 @@ class QSAChainSegmentStep(QSAGeneralTreeStep):
             dtype=torch.long,
             device=self.batch.spec_tree_parents.device,
         )
-        mappings = []
+        mappings, by_kind, alias_checks = [], {}, []
         for journal, name in zip(self.journals, kinds):
-            target = journal.rows.blocks * journal.rows.block_size + journal.rows.rows
-            source = view[name].slot_mapping.long()
-            matches = (target[:, None] == source[None, :]) & (source[None, :] >= 0)
-            # A final value cannot reconstruct an overwritten intermediate row.
-            # This opt-in prototype intentionally synchronizes for the guard.
-            if bool((matches.sum(dim=1) > 1).any()):
-                raise UnsupportedChainTransaction("a chain writes one physical cache row more than once")
-            writer = torch.where(matches, node_ids[None, :], -1).max(dim=1).values
-            mappings.append(writer)
-        return mappings
+            if name not in by_kind:
+                target = journal.rows.blocks * journal.rows.block_size + journal.rows.rows
+                source = view[name].slot_mapping.long()
+                matches = (target[:, None] == source[None, :]) & (source[None, :] >= 0)
+                # Keep the exact alias condition on device until the single
+                # combined guard read in run(). A final value cannot reconstruct
+                # an overwritten intermediate row.
+                alias_checks.append((matches.sum(dim=1) > 1).any())
+                by_kind[name] = torch.where(matches, node_ids[None, :], -1).max(dim=1).values
+            # GeneralTree creates every K/V journal from the same main slots,
+            # and raw-key/RoPE journals from the same raw slots. Their sorted
+            # unique physical row IDs are identical even if row axes differ.
+            mappings.append(by_kind[name])
+        return mappings, torch.stack(alias_checks).any()
 
     def run(self, metadata, hidden_states, positions, output, kwargs):
         """Restore only segment parents, retaining original per-node commit IDs.
@@ -149,9 +153,14 @@ class QSAChainSegmentStep(QSAGeneralTreeStep):
                 valid[torch.tensor(starts, dtype=torch.long, device=logical.device)] = True
                 if logical.numel() > 1:
                     valid[1:] |= logical[1:] == logical[:-1] + 1
-                if not bool(valid.all()):
+                writers, alias = self._writer_maps(view, selected)
+                # One host synchronization preserves both original conditions
+                # and their error priority. No guard is deferred or removed.
+                guard = int(valid.all().to(torch.int32) + (~alias).to(torch.int32) * 2)
+                if not guard & 1:
                     raise UnsupportedChainTransaction("chain logical positions are not consecutive")
-                writers = self._writer_maps(view, selected)
+                if not guard & 2:
+                    raise UnsupportedChainTransaction("a chain writes one physical cache row more than once")
                 before = [journal.rows.read().clone() for journal in self.journals]
                 self._call(rows, local_positions, view, hidden_states, output, kwargs)
                 self.calls += 1

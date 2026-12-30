@@ -63,7 +63,9 @@ class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
 
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
-        self.tree_head = MegaTreeHead(self.model, self.candidate_size)
+        tree_cfg = get_tree_spec_config(self.vllm_config)
+        assert tree_cfg is not None
+        self.tree_head = MegaTreeHead(self.model, self.candidate_size, tree_cfg.score_temperature)
 
     # TODO(vllm-project/vllm): [PATCH] Drop both DFlash overrides when replay stages the complete tree context once.
     def _num_graph_context_tokens(self, num_reqs: int) -> int:

@@ -27,6 +27,7 @@ class TreeSpecConfig:
 
     budget: int | None = Field(default=None, ge=1, le=128, strict=True)
     candidate_size: Literal[64] = 64
+    score_temperature: float = Field(default=1.0, gt=0, allow_inf_nan=False, strict=True)
     qsa_chain_segments: Literal["off", "validate", "enabled"] = "off"
     qsa_canonical_no_journal: Literal["off", "validate", "enabled"] = "off"
     qsa_canonical_request_groups: bool = Field(default=False, strict=True)
@@ -58,6 +59,8 @@ class TreeSpecConfig:
         spec = vllm_config.speculative_config
         draft = spec.draft_model_config if spec is not None else None
         is_mtp = spec is not None and spec.method == "mtp"
+        if is_mtp and self.score_temperature != 1.0:
+            raise ValueError("Tree score_temperature applies only to DFlash conditional logits")
         if self.gdn_apc_canonical_skip != "off" and (
             is_mtp or spec is None or spec.method != "dflash" or not vllm_config.cache_config.enable_prefix_caching
         ):
@@ -205,6 +208,8 @@ class TreeSpecConfig:
     # TODO(vllm-project/vllm#71940): [PATCH] Delegate shared checks to InputProcessor when drafts_trees is set.
     def validate_sampling_params(self, params: SamplingParams) -> None:
         """Reject unsupported tree sampling before the request reaches EngineCore."""
+        if self.score_temperature != 1.0 and params.temperature != 0:
+            raise VLLMValidationError("Experimental tree score_temperature requires greedy target sampling")
         if (
             params.logprobs is not None
             or params.logprob_token_ids

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fused DFlash2 scoring and budgeted best-first search."""
 
+import math
+
 import torch
 from vllm.triton_utils import tl, triton
 
@@ -170,12 +172,22 @@ def build_dflash2_tree(
     successor_codebook,
     tokens,
     parents,
+    *,
+    score_temperature=1.0,
 ):
     """Fill each request's configured budget from its normalized transition rows."""
+    if not math.isfinite(score_temperature) or score_temperature <= 0:
+        raise ValueError("Tree score_temperature must be finite and positive")
     corrections = _compute_dflash2_transition_bias(
         candidate_ids, projected_hidden, root_token_ids, predecessor_codebook, successor_codebook
     )
     scores = corrections.float() + unary_logits.float().unsqueeze(2)
+    if score_temperature != 1.0:
+        # Re-normalize each conditional row after scaling, rather than
+        # scaling already accumulated path scores (which preserves ranking).
+        # Center first so large finite positive logits do not overflow when
+        # sharpening. T=1 retains the original operations and launch count.
+        scores = (scores - scores.amax(dim=-1, keepdim=True)) / score_temperature
     # A parent can contribute at most one sibling per available output slot.
     width = min(candidate_ids.shape[-1], tokens.shape[1])
     values, slots = torch.topk(torch.log_softmax(scores, dim=-1), width, dim=-1, sorted=True)

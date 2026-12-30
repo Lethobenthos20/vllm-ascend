@@ -19,6 +19,19 @@ SPEC.loader.exec_module(MODULE)
 
 
 class DFlashTreeConfigTest(unittest.TestCase):
+    def test_score_temperature_is_positive_finite_and_greedy_only(self):
+        self.assertEqual(MODULE.TreeSpecConfig().score_temperature, 1.0)
+        for value in (0, -1, float("inf"), float("nan"), True):
+            with self.assertRaises(ValueError):
+                MODULE.TreeSpecConfig(score_temperature=value)
+        self.validate(self.runtime(), {"supports_dflash_tree": True}, score_temperature=2.0)
+        runtime = self.runtime()
+        runtime.speculative_config.method = "mtp"
+        with self.assertRaisesRegex(ValueError, "DFlash conditional"):
+            MODULE.TreeSpecConfig(score_temperature=2.0).validate_runtime(runtime)
+        with self.assertRaisesRegex(MODULE.VLLMValidationError, "greedy"):
+            MODULE.TreeSpecConfig(score_temperature=2.0).validate_sampling_params(SimpleNamespace(temperature=0.7))
+
     def test_gdn_apc_skip_is_default_off_and_requires_dflash_apc(self):
         self.assertEqual(MODULE.TreeSpecConfig().gdn_apc_canonical_skip, "off")
         with self.assertRaises(ValueError):

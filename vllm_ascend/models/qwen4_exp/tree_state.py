@@ -67,6 +67,13 @@ class Qwen4TreeState(AscendTreeState):
         from .tree_apc import linearize_gdn_tree_batch, linearize_gdn_tree_state
 
         batched = self.gdn_batched_apc and len(self.counts_host) > 1 and all(c > 0 for c in self.counts_host)
+        batch_linearize = linearize_gdn_tree_batch
+        if batched and path.device.type in ("npu", "privateuseone"):
+            # Keep the independent Torch reference available for CPU contract
+            # checks; device batches use two globally ordered copy launches.
+            from vllm_ascend.ops.triton.spec_decode.tree.gdn_apc import linearize_gdn_tree_batch_copy
+
+            batch_linearize = linearize_gdn_tree_batch_copy
         if batched and self.gdn_apc_group_key != self.counts_host:
             grouped = {}
             for row, count in enumerate(self.counts_host):
@@ -92,7 +99,7 @@ class Qwen4TreeState(AscendTreeState):
                         group = rows[start : start + group_size]
                         pages = metadata.spec_state_indices_tensor.index_select(0, group)[:, : count + 1]
                         paths = path.index_select(0, group)[:, : count + 1]
-                        linearize_gdn_tree_batch(conv, temporal, pages, paths, self.width, is_conv_state_dim_first())
+                        batch_linearize(conv, temporal, pages, paths, self.width, is_conv_state_dim_first())
                 continue
             spec_row = 0
             for row, count in enumerate(self.counts_host):

@@ -632,6 +632,7 @@ Omit the entire `tree_spec_config` key to disable MegaTree.
 | Tree option | Type and default | Behavior |
 | --- | --- | --- |
 | `qsa_chain_segments` | `"off"`, `"validate"`, or `"enabled"`; default `"off"` | Experimental eager DFlash QSA chain transactions on explicitly supported target states. |
+| `qsa_canonical_no_journal` | `"off"`, `"validate"`, or `"enabled"`; default `"off"` | Experimental native-linear QSA cache policy only when every actual local request is a canonical chain. |
 
 The chain candidate reuses the existing sparse indexer, compression and GBSA
 for ancestor-chain segments. It copies the small runtime parent matrix to the
@@ -650,6 +651,23 @@ This mode performs extra computation, snapshots and synchronization and must
 not be used for performance measurements. `"enabled"` selects the candidate
 without the double computation; it still contains conservative safety guards
 and requires independent device correctness and performance evidence.
+
+The separate canonical candidate keeps the same sparse indexer/compression/GBSA
+and explicit tree-metadata connector behavior, but leaves rejected future rows
+physically present, as ordinary linear speculation does. Accepted lengths,
+causal visibility and the native sufficiently sized raw ring prevent those
+rows from becoming visible before they are overwritten. It does not bypass
+GDN/PLE transactions, change the tree, or change sampling. Mixed or branched
+batches retain the configured chain/general transaction.
+
+Canonical `validate` uses a separate contract: per-query outputs are compared
+first, then accepted main rows, legally completed compressed groups, and all
+raw/RoPE rows needed by the next open compression group are compared bitwise
+at commit. It deliberately does not require invisible future rows to match a
+physically rolled-back cache. `QSA_CANONICAL_VALIDATION` status
+`outputs_passed_pending_commit` is not a complete pass; only `passed` at the
+`accepted_visible_state` phase completes that validation step. This does not
+relax the per-node snapshot checks of `qsa_chain_segments="validate"`.
 
 For experimental target-tree GDN preprocessing, set
 `tree_spec_config.gdn_fused_preprocessing` (boolean, default `false`) to `true`.

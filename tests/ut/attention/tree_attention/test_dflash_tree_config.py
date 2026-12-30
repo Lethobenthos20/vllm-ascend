@@ -20,14 +20,18 @@ SPEC.loader.exec_module(MODULE)
 
 class DFlashTreeConfigTest(unittest.TestCase):
     def test_chain_mode_is_typed_default_off_and_requires_target_capability(self):
-        self.assertEqual(MODULE.TreeSpecConfig().qsa_chain_segments, "off")
-        with self.assertRaises(ValueError):
-            MODULE.TreeSpecConfig(qsa_chain_segments="unknown")
-        for mode in ("validate", "enabled"):
-            flags = {"supports_dflash_tree": True}
-            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "chain segments"):
-                self.validate(self.runtime(), flags, qsa_chain_segments=mode)
-            self.validate(self.runtime(), {**flags, "supports_qsa_chain_segments": True}, qsa_chain_segments=mode)
+        for field, capability in (
+            ("qsa_chain_segments", "supports_qsa_chain_segments"),
+            ("qsa_canonical_no_journal", "supports_qsa_canonical_no_journal"),
+        ):
+            self.assertEqual(getattr(MODULE.TreeSpecConfig(), field), "off")
+            with self.assertRaises(ValueError):
+                MODULE.TreeSpecConfig(**{field: "unknown"})
+            for mode in ("validate", "enabled"):
+                flags = {"supports_dflash_tree": True}
+                with self.subTest(field=field, mode=mode), self.assertRaisesRegex(ValueError, "QSA"):
+                    self.validate(self.runtime(), flags, **{field: mode})
+                self.validate(self.runtime(), {**flags, capability: True}, **{field: mode})
 
     def runtime(self, *, prefix=False, eager=True, draft_eager=None, dtype=torch.bfloat16, legacy=False):
         return SimpleNamespace(

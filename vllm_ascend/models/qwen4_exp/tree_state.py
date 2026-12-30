@@ -43,8 +43,10 @@ class Qwen4TreeState(AscendTreeState):
         self.gdn_apc_group_key = None
         self.gdn_apc_groups = []
         self.qsa_chain_mode = tree_config.qsa_chain_segments if tree_config else "off"
+        self.qsa_canonical_mode = tree_config.qsa_canonical_no_journal if tree_config else "off"
         self.qsa_chain_plan = None
         self.qsa_chain_results = []
+        self.qsa_canonical_results = []
 
     def record(self, batch, prefill, num_reqs, capture, slots):
         if capture:
@@ -70,9 +72,10 @@ class Qwen4TreeState(AscendTreeState):
         # QSA layer. Never cache a plan across a new record() on the same tensor.
         self.qsa_chain_plan = None
         self.qsa_chain_results = []
+        self.qsa_canonical_results = []
         if (
             self.mode == "dflash"
-            and self.qsa_chain_mode != "off"
+            and (self.qsa_chain_mode != "off" or self.qsa_canonical_mode != "off")
             and batch.num_draft_tokens
             and all(count >= 0 for count in self.counts_host)
         ):

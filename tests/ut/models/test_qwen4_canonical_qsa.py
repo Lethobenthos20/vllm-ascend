@@ -1,0 +1,165 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Real transaction classes on CPU; sparse math is the existing test fixture."""
+
+import unittest
+from types import SimpleNamespace as NS
+
+import numpy as np
+import torch
+
+from tests.ut.models.test_qwen4_general_tree_qsa import ToySparseQSA, oracle_metadata
+from tests.ut.models.test_qwen4_tree_qsa import MainMetadata, indexer_metadata
+from vllm_ascend.models.qwen4_exp.tree_qsa_canonical import QSACanonicalTransaction
+from vllm_ascend.models.qwen4_exp.tree_qsa_chain import QSAChainPlan
+
+
+def frame(parents, roots, ratio, base):
+    widths, starts = [8, 6], np.array([0, 8, 14])
+    storage = 16 if ratio == 4 else 256
+    table = torch.tensor([[1, 2, 3], [4, 5, 6]])
+    depths = [[0] * 8 for _ in roots]
+    for request in range(2):
+        for node in range(1, 8):
+            depths[request][node] = depths[request][parents[request][node]] + 1
+    logical = [roots[r] + depths[r][n] for r in range(2) for n in range(widths[r])]
+    positions = torch.tensor([logical, [p + 3 for p in logical], [p + 7 for p in logical]])
+    hidden = torch.tensor([base + r * 50 + n + 0.125 for r in range(2) for n in range(widths[r])])[:, None]
+    batch = NS(num_reqs=2, query_start_loc_np=starts, spec_tree_parents=torch.tensor(parents, dtype=torch.int32))
+    state = NS(
+        mode="dflash",
+        counts_host=(7, 5),
+        max_depth=7,
+        qsa_chain_mode="off",
+        qsa_chain_plan=QSAChainPlan.from_host(parents, widths),
+        qsa_canonical_results=[],
+    )
+    metadata = {
+        "main": MainMetadata(14, 8, table, torch.arange(14)),
+        "raw": indexer_metadata([[1], [2]], starts.tolist(), storage=storage, compress_ratio=ratio),
+        "compressed": indexer_metadata(table.tolist(), starts.tolist(), storage=32, compress_ratio=ratio),
+    }
+    return NS(
+        parents=parents,
+        roots=roots,
+        ratio=ratio,
+        storage=storage,
+        table=table,
+        widths=widths,
+        starts=starts,
+        logical=logical,
+        positions=positions,
+        hidden=hidden,
+        batch=batch,
+        state=state,
+        metadata=metadata,
+    )
+
+
+def initial_layer(f, hnd):
+    shape = (7, 2, 128, 2) if hnd else (7, 128, 2, 2)
+    caches = [
+        torch.zeros(shape),
+        torch.zeros(shape),
+        torch.zeros((3, f.storage, 1, 1)),
+        torch.zeros((3, f.storage, 1, 3), dtype=torch.long),
+        torch.zeros((7, 32, 1, 1)),
+    ]
+    layer = ToySparseQSA(caches, hnd, f.ratio)
+    for req, root in enumerate(f.roots):
+        for pos in range(root):
+            value = req * 100 + pos / 8
+            for cache in layer.kv_cache:
+                layer.main_row(cache, int(f.table[req, pos // 128]), pos % 128).fill_(value)
+            layer.indexer.raw_key_cache.key_cache[req + 1, pos % f.storage, 0, 0] = value
+            layer.indexer.raw_key_cache.rope_position_cache[req + 1, pos % f.storage, 0] = torch.tensor(
+                [pos, pos + 3, pos + 7]
+            )
+        for group in range(root // f.ratio):
+            layer.indexer.compressed_key_cache.kv_cache[int(f.table[req, group // 32]), group % 32, 0, 0] = (
+                req * 100 + (group * f.ratio + (f.ratio - 1) / 2) / 8
+            )
+    return layer
+
+
+def path_to(parents, tip):
+    out = []
+    while tip >= 0:
+        out.append(tip)
+        tip = parents[tip]
+    return list(reversed(out))
+
+
+def execute(model, f, req, path):
+    result = torch.empty((1, 1))
+    for node in path:
+        row = f.starts[req] + node
+        model._run_qsa(
+            f.hidden[row : row + 1],
+            f.positions[:, row : row + 1],
+            result,
+            oracle_metadata(f.table, req, f.logical[row], f.ratio, f.storage),
+        )
+    return result
+
+
+def oracle_outputs(model, f, hnd):
+    output = torch.zeros((17, 1))
+    for req, width in enumerate(f.widths):
+        for node in range(width):
+            oracle = ToySparseQSA(model.caches(), hnd, f.ratio)
+            output[f.starts[req] + node] = execute(oracle, f, req, path_to(f.parents[req], node))[0]
+    return output
+
+
+class TestCanonicalNoJournal(unittest.TestCase):
+    def test_two_rounds_with_rejection_and_compression_boundaries(self):
+        chain = [list(range(-1, 7)) for _ in range(2)]
+        branch = [[-1, 0, 1, 1, 3, 0, 5, 6], [-1, 0, 1, 2, 1, 4, 5, 6]]
+        for ratio in (4, 128):
+            for hnd in (False, True):
+                for counts in ((0, 0), (1, 1), (3, 4), (8, 6)):
+                    for next_parents in (chain, branch):
+                        with self.subTest(ratio=ratio, hnd=hnd, counts=counts, next_parents=next_parents):
+                            roots = [126, 127] if ratio == 4 else [254, 255]
+                            first = frame(chain, roots, ratio, 1000)
+                            initial = initial_layer(first, hnd)
+                            actual = ToySparseQSA(initial.caches(), hnd, ratio)
+                            transaction = QSACanonicalTransaction(actual, first.batch, first.state, "validate")
+                            output = torch.empty((17, 1))
+                            transaction.run(first.metadata, first.hidden, first.positions, output, {})
+                            self.assertFalse(transaction.candidate.journals)
+                            torch.testing.assert_close(output, oracle_outputs(initial, first, hnd), rtol=0, atol=0)
+                            self.assertEqual(
+                                first.state.qsa_canonical_results[-1]["status"], "outputs_passed_pending_commit"
+                            )
+                            after_run = [cache.clone() for cache in actual.caches()]
+                            accepted = torch.arange(8).repeat(2, 1)
+                            transaction.commit(accepted, torch.tensor(counts))
+                            self.assertEqual(first.state.qsa_canonical_results[-1]["status"], "passed")
+                            # No-op commit is observable: no physical rollback.
+                            for a, b in zip(actual.caches(), after_run):
+                                torch.testing.assert_close(a, b, rtol=0, atol=0)
+                            committed = ToySparseQSA(initial.caches(), hnd, ratio)
+                            for req, count in enumerate(counts):
+                                execute(committed, first, req, list(range(count)))
+                            second = frame(
+                                next_parents, [root + count for root, count in zip(roots, counts)], ratio, 2000
+                            )
+                            wanted = oracle_outputs(committed, second, hnd)
+                            next_transaction = QSACanonicalTransaction(actual, second.batch, second.state, "validate")
+                            next_transaction.run(second.metadata, second.hidden, second.positions, output, {})
+                            torch.testing.assert_close(output, wanted, rtol=0, atol=0)
+                            tips = [2, 4]
+                            paths = [path_to(next_parents[req], tip) for req, tip in enumerate(tips)]
+                            path_tensor = torch.zeros((2, 8), dtype=torch.long)
+                            for req, path in enumerate(paths):
+                                path_tensor[req, : len(path)] = torch.tensor(path)
+                            next_transaction.commit(path_tensor, torch.tensor([len(path) for path in paths]))
+                            self.assertEqual(
+                                second.state.qsa_canonical_results[-1]["status"],
+                                "passed" if next_parents == chain else "fallback",
+                            )
+
+
+if __name__ == "__main__":
+    unittest.main()

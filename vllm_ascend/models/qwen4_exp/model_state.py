@@ -58,6 +58,7 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     supports_dflash_tree = True
     supports_dflash_tree_prefix_caching = True
     supports_qsa_chain_segments = True
+    supports_qsa_canonical_no_journal = True
     supports_fused_tree_gdn = True
     supports_fused_tree_ple = True
     supports_strided_tree_qsa_rows = True

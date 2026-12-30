@@ -28,6 +28,7 @@ class TreeSpecConfig:
     budget: int | None = Field(default=None, ge=1, le=128, strict=True)
     candidate_size: Literal[64] = 64
     qsa_chain_segments: Literal["off", "validate", "enabled"] = "off"
+    qsa_canonical_no_journal: Literal["off", "validate", "enabled"] = "off"
     gdn_fused_preprocessing: bool = Field(default=False, strict=True)
     gdn_norm_epsilon: float = Field(default=1e-6, gt=0, allow_inf_nan=False)
     ple_fused_convolution: bool = Field(default=False, strict=True)
@@ -77,6 +78,14 @@ class TreeSpecConfig:
             state_cls = get_state() if get_state is not None else None
             if is_mtp or not capability_dflash or not getattr(state_cls, "supports_qsa_chain_segments", False):
                 raise ValueError("QSA chain segments require explicit eager DFlash target-state support")
+        if self.qsa_canonical_no_journal != "off":
+            from vllm.model_executor.model_loader import get_model_cls
+
+            model_cls = get_model_cls(vllm_config.model_config)
+            get_state = getattr(model_cls, "get_model_state_cls", None)
+            state_cls = get_state() if get_state is not None else None
+            if is_mtp or not capability_dflash or not getattr(state_cls, "supports_qsa_canonical_no_journal", False):
+                raise ValueError("Canonical no-journal QSA requires explicit eager DFlash target-state support")
         if self.gdn_fused_preprocessing or self.ple_fused_convolution:
             self._validate_fused_tree_runtime(vllm_config)
         # ``budget`` is the maximum number of nodes in the verification tree,

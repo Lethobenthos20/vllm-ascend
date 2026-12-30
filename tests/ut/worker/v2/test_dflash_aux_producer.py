@@ -122,6 +122,80 @@ class ProducerIntegrationTest(unittest.TestCase):
             finally:
                 producer.close()
 
+    def test_actual_worker_warmup_suspends_aux_owners_and_restores_strict_binding(self):
+        consumer_module = load_source(
+            "qwen4_cpu_aux_warmup_consumer",
+            ROOT / "vllm_ascend/worker/v2/spec_decode/dflash/aux_consumer.py",
+        )
+        source = ROOT / "vllm_ascend/worker/worker.py"
+        syntax = ast.parse(source.read_text())
+        # Execute the actual worker-owned context, not a reproduction of it.
+        guard = next(
+            node
+            for node in ast.walk(syntax)
+            if isinstance(node, ast.With)
+            and any(
+                isinstance(item, ast.Expr)
+                and isinstance(item.value, ast.Call)
+                and isinstance(item.value.func, ast.Name)
+                and item.value.func.id == "warmup_kernels"
+                for item in node.body
+            )
+        )
+        code = compile(ast.fix_missing_locations(ast.Module(body=[guard], type_ignores=[])), str(source), "exec")
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as path:
+                config = self.config(path)
+                model = SimpleNamespace(_dflash_aux_schema=config.schema())
+                producer = PRODUCER.DFlashAuxProducer(config, model, is_last_pp_rank=False)
+                consumer = consumer_module.DFlashAuxConsumer(
+                    config,
+                    None,
+                    parse_transfer=lambda data, role: None,
+                    read_manifest=None,
+                    event_factory=None,
+                )
+                data = SimpleNamespace(req_id="synthetic", sampling_params=None)
+
+                def warmup(*args, producer=producer, consumer=consumer, data=data, fail=fail):
+                    producer.add_request(data)
+                    consumer.add_request(0, data)
+                    producer.prepare(SimpleNamespace(req_ids=[data.req_id]))
+                    consumer.import_batch(None, None)
+                    producer.publish()
+                    self.assertEqual(producer.requests, {})
+                    self.assertEqual(consumer.pending, {})
+                    if fail:
+                        raise RuntimeError("warmup failed")
+
+                namespace = dict(
+                    self=SimpleNamespace(model_runner=None, execute_model=None, sample_tokens=None),
+                    eplb=None,
+                    offload_manager=None,
+                    nullcontext=nullcontext,
+                    aux_producer=producer,
+                    aux_consumer=consumer,
+                    warmup_kernels=warmup,
+                )
+                try:
+                    if fail:
+                        with self.assertRaisesRegex(RuntimeError, "warmup failed"):
+                            exec(code, namespace)
+                    else:
+                        exec(code, namespace)
+                    self.assertFalse(producer._capture_suspended)
+                    self.assertFalse(consumer._import_suspended)
+                    self.assertEqual(producer.plan, [])
+                    self.assertEqual(model._dflash_aux_row_slices, ())
+                    with self.assertRaisesRegex(ValueError, "lacks transfer binding"):
+                        producer.add_request(data)
+                    with self.assertRaisesRegex(ValueError, "complete auxiliary transfer descriptor"):
+                        consumer.add_request(0, data)
+                    producer.add_request(self.data(self.transfer(config, "real", 1, 8)))
+                    self.assertIn("real", producer.requests)
+                finally:
+                    producer.close()
+
     def test_binding_apc_gap_and_slot_reuse_are_not_ready(self):
         with tempfile.TemporaryDirectory() as path:
             config = self.config(path)

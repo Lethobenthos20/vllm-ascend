@@ -94,6 +94,22 @@ class ConsumerTest(unittest.TestCase):
         )
         return SimpleNamespace(**locals())
 
+    def test_suspended_warmup_preserves_pending_and_nested_scope_restores(self):
+        f = self.fixture()
+        f.consumer.add_request(3, f.data)
+        pending = f.consumer.pending[3]
+        missing = SimpleNamespace(transfer=None)
+        with f.consumer.suspend_import():
+            with f.consumer.suspend_import():
+                f.consumer.add_request(3, missing)
+                f.consumer.import_batch(None, None)
+            self.assertTrue(f.consumer._import_suspended)
+            self.assertIs(f.consumer.pending[3], pending)
+        self.assertFalse(f.consumer._import_suspended)
+        with self.assertRaisesRegex(ValueError, "complete auxiliary transfer descriptor"):
+            f.consumer.add_request(3, missing)
+        self.assertNotIn(3, f.consumer.pending)
+
     def test_read_project_event_and_per_layer_physical_slots(self):
         for source in ("hc_mean", "hc_mix"):
             with self.subTest(source=source):

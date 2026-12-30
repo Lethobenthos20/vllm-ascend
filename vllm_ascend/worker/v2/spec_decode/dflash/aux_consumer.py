@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Request-scoped import of complete Qwen4 DFlash context on a PD consumer."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -35,8 +36,21 @@ class DFlashAuxConsumer:
         self.read_manifest = read_manifest
         self.event_factory = event_factory
         self.pending: dict[int, _PendingTail] = {}
+        self._import_suspended = False
+
+    @contextmanager
+    def suspend_import(self):
+        """Retain strict real-request binding outside owner-controlled warmup."""
+        previous = self._import_suspended
+        self._import_suspended = True
+        try:
+            yield
+        finally:
+            self._import_suspended = previous
 
     def add_request(self, index, data):
+        if self._import_suspended:
+            return
         self.pending.pop(index, None)
         transfer = self.parse_transfer(data, role="consumer")
         if transfer is None:
@@ -57,6 +71,8 @@ class DFlashAuxConsumer:
 
     def import_batch(self, speculator, batch):
         """Import before draft context preparation; failure never becomes cold-ready."""
+        if self._import_suspended:
+            return
         if speculator.block_tables.cp_size != 1:
             raise ValueError("Qwen4 DFlash auxiliary import currently requires unsharded private context slots")
         work = []

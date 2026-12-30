@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Producer runtime binding to native request, PP, and auxiliary object owners."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from vllm_ascend.models.qwen4_exp.dflash_aux import DFlashAuxSpan, queue_aux_objects, require_complete_tail
@@ -24,13 +25,28 @@ class DFlashAuxProducer:
         self.model = model
         self.requests = {}
         self.plan = []
+        self._capture_suspended = False
         if getattr(model, "_dflash_aux_schema", None) != self.schema:
             raise ValueError("DFlash auxiliary producer model/worker schemas disagree")
         self.writer = AuxObjectWriter(make_aux_store(config), timeout_s=config.timeout_s) if is_last_pp_rank else None
 
+    @contextmanager
+    def suspend_capture(self):
+        """Skip auxiliary I/O only inside the trusted worker kernel-warmup scope."""
+        previous = self._capture_suspended
+        self._capture_suspended = True
+        self.abort_step()
+        try:
+            yield
+        finally:
+            self.abort_step()
+            self._capture_suspended = previous
+
     def add_request(self, data):
         from vllm_ascend.distributed.kv_transfer.dflash_aux_protocol import transfer_from_worker_request
 
+        if self._capture_suspended:
+            return
         transfer = transfer_from_worker_request(data, role="producer")
         if transfer is None:
             raise ValueError("DFlash auxiliary producer request lacks transfer binding")
@@ -50,6 +66,8 @@ class DFlashAuxProducer:
 
     def prepare(self, batch):
         self.abort_step()
+        if self._capture_suspended:
+            return
         for index, req_id in enumerate(batch.req_ids):
             request = self.requests.get(req_id)
             if request is None:

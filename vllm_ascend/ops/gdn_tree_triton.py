@@ -41,6 +41,7 @@ def recurrent_gated_delta_rule_tree_kernel(
     NORM_EPS: tl.constexpr,
     SOFTPLUS_BETA: tl.constexpr,
     SOFTPLUS_THRESHOLD: tl.constexpr,
+    CACHE_TERMINAL_PARENT: tl.constexpr,
 ):
     pid_v = tl.program_id(0)
     head = tl.program_id(1)
@@ -72,6 +73,17 @@ def recurrent_gated_delta_rule_tree_kernel(
         m_vk = m_v[:, None] & m_k[None, :]
 
         ssm_prev = tl.full((), -1, tl.int32)
+        if CACHE_TERMINAL_PARENT:
+            # Adapt the two-state comb scheduling idea from aeytkn's PR #23879
+            # (da4b1b84), retaining this kernel's complete-state page writes.
+            # An aliased first leaf can overwrite the parent page, in which
+            # case the existing page-reload semantics must remain in effect.
+            use_cached_parent = tl.full((), False, tl.int1)
+            if T == 3:
+                use_cached_parent = (
+                    (tl.load(parent + 1) == 0) & (tl.load(parent + 2) == 0) & (tl.load(table) != tl.load(table + 1))
+                )
+            terminal_parent = state
 
         for t in range(0, T):
             # Direct scalar reads (independent of the recurrence chain, pipelinable)
@@ -87,7 +99,12 @@ def recurrent_gated_delta_rule_tree_kernel(
                 beta_t = tl.sigmoid(beta_t)
 
             # Tree branch: parent page != previous token's write page -> reload from parent
-            if (t > 0) & (init_t != ssm_prev):
+            reload_parent = (t > 0) & (init_t != ssm_prev)
+            if CACHE_TERMINAL_PARENT:
+                if (t == 2) & use_cached_parent:
+                    state = terminal_parent
+                    reload_parent = tl.full((), False, tl.int1)
+            if reload_parent:
                 tl.debug_barrier()
                 state = tl.load(
                     state_ptr + init_t.to(tl.int64) * PAGE_STRIDE + page_in,
@@ -132,6 +149,9 @@ def recurrent_gated_delta_rule_tree_kernel(
             delta = (v_t - kS) * beta_t
             state = state + delta[:, None] * k_t[None, :]
             o_t = tl.sum(state * q_t[None, :], axis=1)
+            if CACHE_TERMINAL_PARENT:
+                if t == 0:
+                    terminal_parent = state
 
             # Write out
             tl.store(
@@ -165,6 +185,7 @@ def tree_recurrent(
     norm_epsilon=None,
     softplus_beta=1.0,
     softplus_threshold=20.0,
+    terminal_fork_registers=False,
 ):
     """Run tree recurrence, optionally consuming raw projections.
 
@@ -174,10 +195,17 @@ def tree_recurrent(
     g carries raw a, beta carries raw b only with sigmoid fusion, and A_log /
     dt_bias must be contiguous FP32 vectors. Intermediate math stays FP32.
     Candidate formulas are not a claim of native fused numerical parity.
+
+    terminal_fork_registers requests the bounded three-node terminal-fork
+    specialization. Other dtypes/shapes retain the original specialization;
+    device-side parent and alias checks retain page reloads for other rows.
+    Complete state writes and the APC linearization contract are unchanged.
     """
     flags = (use_qk_l2norm_in_kernel, use_gate_in_kernel, use_beta_sigmoid_in_kernel)
     if any(type(flag) is not bool for flag in flags):
         raise ValueError("Tree fusion flags must be bool")
+    if type(terminal_fork_registers) is not bool:
+        raise ValueError("terminal_fork_registers must be bool")
     if use_qk_l2norm_in_kernel and (norm_epsilon is None or not math.isfinite(norm_epsilon) or norm_epsilon <= 0):
         raise ValueError("QK fusion requires explicit positive finite norm_epsilon")
     if use_gate_in_kernel:
@@ -208,6 +236,15 @@ def tree_recurrent(
     block_v = 32 if rows == 1 and dk == 128 and dv == 128 and _build_info.__device_type__ == "A5" else 64
     assert pages.stride(1) == 1 and columns.is_contiguous()
     assert pages.shape[1] >= columns.shape[1] and pages.shape[0] >= rows
+    # FP32 storage is required: caching an unrounded register state would
+    # otherwise differ from reloading a lower-precision parent page.
+    cache_terminal_parent = (
+        terminal_fork_registers
+        and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        and state.dtype == torch.float32
+        and dk == dv == 128
+        and columns.shape[1] == 3
+    )
     out = torch.empty_like(v)
     recurrent_gated_delta_rule_tree_kernel[(triton.cdiv(dv, block_v), nv, rows)](
         q,
@@ -240,5 +277,6 @@ def tree_recurrent(
         norm_epsilon if use_qk_l2norm_in_kernel else 1.0,
         softplus_beta,
         softplus_threshold,
+        cache_terminal_parent,
     )
     return out

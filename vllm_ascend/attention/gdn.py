@@ -1226,6 +1226,15 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                         spec_causal_conv1d_meta.query_start_loc,
                         spec_state_indices_tensor,
                         tree.columns,
+                        # Only a complete, uniformly packed terminal fork is
+                        # eligible. Mixed/prefill/truncated rows keep the
+                        # original recurrent specialization.
+                        terminal_fork_registers=(
+                            getattr(tree, "parents_host", None) == (-1, 0, 0)
+                            and bool(getattr(tree, "counts_host", ()))
+                            and all(count == 2 for count in tree.counts_host)
+                            and spec_state_indices_tensor.shape[0] == len(tree.counts_host)
+                        ),
                         **tree_fusion_kwargs,
                     )
                 elif use_upstream_recurrent:

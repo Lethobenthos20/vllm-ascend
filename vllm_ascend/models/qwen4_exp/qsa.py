@@ -2570,7 +2570,18 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 if config is not None and config.qsa_canonical_request_groups
                 else QSACanonicalTransaction
             )
-            step = canonical_cls(self, batch, tree, tree.qsa_canonical_mode, use_strided_row_copy=use_strided_row_copy)
+            step = canonical_cls(
+                self,
+                batch,
+                tree,
+                tree.qsa_canonical_mode,
+                use_strided_row_copy=use_strided_row_copy,
+                **(
+                    {"split_ordinary": config.qsa_mixed_ordinary_groups}
+                    if canonical_cls is QSAGroupedCanonicalTransaction
+                    else {}
+                ),
+            )
         if not step.requests:
             return
         parallel = self.vllm_config.parallel_config

@@ -31,6 +31,7 @@ class TreeSpecConfig:
     qsa_chain_segments: Literal["off", "validate", "enabled"] = "off"
     qsa_canonical_no_journal: Literal["off", "validate", "enabled"] = "off"
     qsa_canonical_request_groups: bool = Field(default=False, strict=True)
+    qsa_mixed_ordinary_groups: bool = Field(default=False, strict=True)
     gdn_fused_preprocessing: bool = Field(default=False, strict=True)
     gdn_norm_epsilon: float = Field(default=1e-6, gt=0, allow_inf_nan=False)
     ple_fused_convolution: bool = Field(default=False, strict=True)
@@ -54,6 +55,8 @@ class TreeSpecConfig:
 
     # TODO(vllm-project/vllm#71940): [PATCH] Delegate shared checks to VllmConfig when drafts_trees is set.
     def validate_runtime(self, vllm_config: VllmConfig) -> None:
+        if self.qsa_mixed_ordinary_groups and not self.qsa_canonical_request_groups:
+            raise ValueError("Mixed ordinary QSA routing requires canonical request groups")
         if self.qsa_canonical_request_groups and self.qsa_canonical_no_journal == "off":
             raise ValueError("Canonical request groups require canonical no-journal mode")
         spec = vllm_config.speculative_config

@@ -256,6 +256,7 @@ class QSAChainTransaction:
                 self.layer, self.batch, self.tree, use_strided_row_copy=self.use_strided_row_copy
             )
             candidate.requests = self.requests
+            candidate.ordinary = self.reference.ordinary
             candidate.run(metadata, hidden_states, positions, output, kwargs)
         except UnsupportedChainTransaction as error:
             self.selected = self.reference

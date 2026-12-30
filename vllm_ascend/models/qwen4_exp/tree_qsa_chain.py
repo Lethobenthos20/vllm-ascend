@@ -122,7 +122,9 @@ class QSAChainSegmentStep(QSAGeneralTreeStep):
             raise UnsupportedChainTransaction("device chain transactions require BF16 floating caches")
         self.journals = self._make_tree_journals(metadata, positions)
         for journal in self.journals:
-            journal.rows.leaves = [journal.rows.parent.clone() for _ in range(max(self.widths))]
+            journal.rows.leaves = [
+                journal.rows.parent.clone() for _ in range(max(self.widths[request] for request in self.requests))
+            ]
         paths = {request: self.plan.paths[request] for request in self.requests}
         owner_of = {request: owner for owner, request in enumerate(self.requests)}
         indices = torch.tensor(self.requests, dtype=torch.long, device=positions.device)
@@ -211,10 +213,12 @@ def _first_difference(actual, expected, *, exact):
 class QSAChainTransaction:
     """Default-off candidate; validate mode runs the real reference first."""
 
-    def __init__(self, layer, batch, tree, mode, *, use_strided_row_copy=False):
+    def __init__(self, layer, batch, tree, mode, *, use_strided_row_copy=False, requests=None):
         self.layer, self.batch, self.tree, self.mode = layer, batch, tree, mode
         self.use_strided_row_copy = use_strided_row_copy
         self.reference = QSAGeneralTreeStep(layer, batch, tree, use_strided_row_copy=use_strided_row_copy)
+        if requests is not None:
+            self.reference.requests = list(requests)
         self.requests = self.reference.requests
         self.selected = self.reference
 
@@ -243,6 +247,7 @@ class QSAChainTransaction:
             candidate = QSAChainSegmentStep(
                 self.layer, self.batch, self.tree, use_strided_row_copy=self.use_strided_row_copy
             )
+            candidate.requests = self.requests
             candidate.run(metadata, hidden_states, positions, output, kwargs)
         except UnsupportedChainTransaction as error:
             self.selected = self.reference

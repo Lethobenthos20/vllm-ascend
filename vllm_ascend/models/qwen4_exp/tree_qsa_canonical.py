@@ -18,7 +18,7 @@ class QSACanonicalChainStep(QSAGeneralTreeStep):
         return (
             bool(self.requests)
             and not self.ordinary
-            and len(self.requests) == self.batch.num_reqs
+            and (getattr(self, "request_subset", False) or len(self.requests) == self.batch.num_reqs)
             and plan is not None
             and plan.widths == tuple(self.widths)
             and all(plan.parents[request] == tuple(range(-1, self.widths[request] - 1)) for request in self.requests)
@@ -33,11 +33,12 @@ class QSACanonicalChainStep(QSAGeneralTreeStep):
         rows, local_positions, view = self._stage(metadata, self.requests, None, positions)
         raw = view[self.layer.indexer.raw_key_cache.prefix]
         ratio = int(self.layer.indexer.compress_ratio)
-        if max(self.widths) - 1 + ratio > raw.storage_block_size:
+        if max(self.widths[request] for request in self.requests) - 1 + ratio > raw.storage_block_size:
             raise UnsupportedChainTransaction("native ring cannot retain committed open group plus lookahead")
         logical = raw.logical_positions
         starts, cursor = [], 0
-        for width in self.widths:
+        for request in self.requests:
+            width = self.widths[request]
             starts.append(cursor)
             cursor += width
         valid = torch.zeros(logical.numel(), dtype=torch.bool, device=logical.device)
@@ -64,11 +65,15 @@ class QSACanonicalChainStep(QSAGeneralTreeStep):
 class QSACanonicalTransaction:
     """Separate visible-state validator; never relaxes the snapshot validator."""
 
-    def __init__(self, layer, batch, tree, mode, *, use_strided_row_copy=False):
+    def __init__(self, layer, batch, tree, mode, *, use_strided_row_copy=False, requests=None):
         self.layer, self.batch, self.tree, self.mode = layer, batch, tree, mode
         self.strided = use_strided_row_copy
         self.reference = QSAGeneralTreeStep(layer, batch, tree, use_strided_row_copy=use_strided_row_copy)
         self.candidate = QSACanonicalChainStep(layer, batch, tree, use_strided_row_copy=use_strided_row_copy)
+        if requests is not None:
+            self.reference.requests = list(requests)
+            self.candidate.requests = list(requests)
+            self.candidate.request_subset = True
         self.requests = self.reference.requests
         self.selected = self.reference
         self.canonical = False
@@ -80,6 +85,7 @@ class QSACanonicalTransaction:
             mode=self.mode,
             compression_ratio=int(self.layer.indexer.compress_ratio),
             tree_requests=len(self.requests),
+            request_indices=list(self.requests),
         )
         self.tree.qsa_canonical_results.append(result)
         if self.mode == "validate" or result.get("status") == "mismatch":
@@ -88,7 +94,12 @@ class QSACanonicalTransaction:
     def _fallback(self, metadata, hidden_states, positions, output, kwargs, reason):
         if getattr(self.tree, "qsa_chain_mode", "off") != "off":
             self.selected = QSAChainTransaction(
-                self.layer, self.batch, self.tree, self.tree.qsa_chain_mode, use_strided_row_copy=self.strided
+                self.layer,
+                self.batch,
+                self.tree,
+                self.tree.qsa_chain_mode,
+                use_strided_row_copy=self.strided,
+                requests=self.requests,
             )
         else:
             self.selected = self.reference
@@ -174,7 +185,9 @@ class QSACanonicalTransaction:
         ratio = int(self.layer.indexer.compress_ratio)
         roots = raw.logical_positions.index_select(0, raw.query_start_loc[:-1].long())
         next_positions = roots + counts
-        logical_nodes = torch.cat([torch.arange(width, device=path.device) for width in self.reference.widths])
+        logical_nodes = torch.cat(
+            [torch.arange(self.reference.widths[request], device=path.device) for request in self.requests]
+        )
         source_accepted = logical_nodes < counts.index_select(0, raw.token_to_req.long())
         names = {"main": self.layer.layer_name, "compressed": self.layer.indexer.compressed_key_cache.prefix}
         difference = None
@@ -224,3 +237,94 @@ class QSACanonicalTransaction:
         self._record(result)
         if difference is not None:
             raise RuntimeError("Canonical QSA visible-cache mismatch: " + json.dumps(difference))
+
+
+class QSAGroupedCanonicalTransaction:
+    """Partition actual tree requests without changing global token/path IDs.
+
+    Every child receives a private output/gate scratch: its zero_ and rollback
+    cannot erase another group's output. Journals cover only that child's
+    request-private mutable suffix; allocator CoW remains a prerequisite.
+    """
+
+    def __init__(self, layer, batch, tree, mode, *, use_strided_row_copy=False):
+        self.layer, self.batch, self.tree, self.mode = layer, batch, tree, mode
+        self.strided = use_strided_row_copy
+        self.reference = QSAGeneralTreeStep(layer, batch, tree, use_strided_row_copy=use_strided_row_copy)
+        self.requests = self.reference.requests
+        self.children = []
+        self.fallback = None
+
+    def run(self, metadata, hidden_states, positions, output, kwargs):
+        plan = self.tree.qsa_chain_plan
+        if self.reference.ordinary or plan is None or plan.widths != tuple(self.reference.widths):
+            self.fallback = QSACanonicalTransaction(
+                self.layer, self.batch, self.tree, self.mode, use_strided_row_copy=self.strided
+            )
+            self.fallback.run(metadata, hidden_states, positions, output, kwargs)
+            return
+        canonical = [
+            request
+            for request in self.requests
+            if plan.parents[request] == tuple(range(-1, self.reference.widths[request] - 1))
+            and 0 < self.reference.widths[request] <= self.reference.max_depth + 1
+        ]
+        branch = [request for request in self.requests if request not in canonical]
+        if not canonical or not branch:
+            self.fallback = QSACanonicalTransaction(
+                self.layer, self.batch, self.tree, self.mode, use_strided_row_copy=self.strided
+            )
+            self.fallback.run(metadata, hidden_states, positions, output, kwargs)
+            return
+        output.zero_()
+        for requests, is_canonical in ((branch, False), (canonical, True)):
+            if not requests:
+                continue
+            if is_canonical:
+                child = QSACanonicalTransaction(
+                    self.layer,
+                    self.batch,
+                    self.tree,
+                    self.mode,
+                    use_strided_row_copy=self.strided,
+                    requests=requests,
+                )
+            else:
+                child = (
+                    QSAChainTransaction(
+                        self.layer,
+                        self.batch,
+                        self.tree,
+                        getattr(self.tree, "qsa_chain_mode", "off"),
+                        use_strided_row_copy=self.strided,
+                        requests=requests,
+                    )
+                    if getattr(self.tree, "qsa_chain_mode", "off") != "off"
+                    else self.reference
+                )
+                if child is self.reference:
+                    child.requests = requests
+            scratch = torch.empty_like(output)
+            child_kwargs = dict(kwargs)
+            if kwargs.get("gate") is not None:
+                child_kwargs["gate"] = kwargs["gate"].clone()
+            child.run(metadata, hidden_states, positions, scratch, child_kwargs)
+            rows = torch.tensor(
+                [
+                    row
+                    for request in requests
+                    for row in range(self.reference.starts[request], self.reference.starts[request + 1])
+                ],
+                dtype=torch.long,
+                device=output.device,
+            )
+            output.index_copy_(0, rows, scratch.index_select(0, rows))
+            if kwargs.get("gate") is not None:
+                kwargs["gate"].index_copy_(0, rows, child_kwargs["gate"].index_select(0, rows))
+            self.children.append(child)
+
+    def commit(self, path, num_sampled):
+        if self.fallback is not None:
+            self.fallback.commit(path, num_sampled)
+        for child in self.children:
+            child.commit(path, num_sampled)

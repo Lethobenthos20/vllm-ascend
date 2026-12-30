@@ -2563,11 +2563,14 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 self, batch, tree, tree.qsa_chain_mode, use_strided_row_copy=use_strided_row_copy
             )
         if getattr(tree, "mode", None) == "dflash" and getattr(tree, "qsa_canonical_mode", "off") != "off":
-            from .tree_qsa_canonical import QSACanonicalTransaction
+            from .tree_qsa_canonical import QSACanonicalTransaction, QSAGroupedCanonicalTransaction
 
-            step = QSACanonicalTransaction(
-                self, batch, tree, tree.qsa_canonical_mode, use_strided_row_copy=use_strided_row_copy
+            canonical_cls = (
+                QSAGroupedCanonicalTransaction
+                if config is not None and config.qsa_canonical_request_groups
+                else QSACanonicalTransaction
             )
+            step = canonical_cls(self, batch, tree, tree.qsa_canonical_mode, use_strided_row_copy=use_strided_row_copy)
         if not step.requests:
             return
         parallel = self.vllm_config.parallel_config

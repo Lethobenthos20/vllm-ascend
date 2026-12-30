@@ -19,6 +19,19 @@ SPEC.loader.exec_module(MODULE)
 
 
 class DFlashTreeConfigTest(unittest.TestCase):
+    def test_request_groups_are_strict_default_off_and_require_canonical_mode(self):
+        self.assertFalse(MODULE.TreeSpecConfig().qsa_canonical_request_groups)
+        with self.assertRaises(ValueError):
+            MODULE.TreeSpecConfig(qsa_canonical_request_groups=1)
+        with self.assertRaisesRegex(ValueError, "require canonical"):
+            MODULE.TreeSpecConfig(qsa_canonical_request_groups=True).validate_runtime(self.runtime())
+        self.validate(
+            self.runtime(),
+            {"supports_dflash_tree": True, "supports_qsa_canonical_no_journal": True},
+            qsa_canonical_request_groups=True,
+            qsa_canonical_no_journal="validate",
+        )
+
     def test_chain_mode_is_typed_default_off_and_requires_target_capability(self):
         for field, capability in (
             ("qsa_chain_segments", "supports_qsa_chain_segments"),

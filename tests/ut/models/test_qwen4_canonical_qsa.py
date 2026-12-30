@@ -9,7 +9,7 @@ import torch
 
 from tests.ut.models.test_qwen4_general_tree_qsa import ToySparseQSA, oracle_metadata
 from tests.ut.models.test_qwen4_tree_qsa import MainMetadata, indexer_metadata
-from vllm_ascend.models.qwen4_exp.tree_qsa_canonical import QSACanonicalTransaction
+from vllm_ascend.models.qwen4_exp.tree_qsa_canonical import QSACanonicalTransaction, QSAGroupedCanonicalTransaction
 from vllm_ascend.models.qwen4_exp.tree_qsa_chain import QSAChainPlan
 
 
@@ -145,6 +145,76 @@ class TestCanonicalNoJournal(unittest.TestCase):
                         torch.testing.assert_close(slots, expected_slots, rtol=0, atol=0)
                         self.assertEqual(bool(ring.valid[: f.storage].all()), not null_first)
                         self.assertTrue(bool(ring.valid[f.storage :].all()))
+
+    def test_grouped_gate_scatter_and_ordinary_fallback(self):
+        class GateQSA(ToySparseQSA):
+            def _run_qsa(self, hidden, positions, output, _tree_metadata, **kwargs):
+                super()._run_qsa(hidden, positions, output, _tree_metadata, **kwargs)
+                kwargs["gate"].copy_(hidden * 2 + 3)
+
+        chain = list(range(-1, 7))
+        branch = [-1, 0, 1, 1, 3, 0, 5, 6]
+        for ordinary in (False, True):
+            f = frame([chain, chain if ordinary else branch], [126, 127], 4, 1000)
+            if ordinary:
+                f.state.counts_host = (-1, 5)
+            f.state.qsa_chain_mode = "validate"
+            f.state.qsa_chain_results = []
+            initial = initial_layer(f, False)
+            actual = GateQSA(initial.caches(), False, 4)
+            transaction = QSAGroupedCanonicalTransaction(actual, f.batch, f.state, "validate")
+            output, gate = torch.empty((17, 1)), torch.full((17, 1), -999.0)
+            transaction.run(f.metadata, f.hidden, f.positions, output, {"gate": gate})
+            torch.testing.assert_close(output, oracle_outputs(initial, f, False), rtol=0, atol=0)
+            torch.testing.assert_close(gate[:14], f.hidden * 2 + 3, rtol=0, atol=0)
+            torch.testing.assert_close(gate[14:], torch.full((3, 1), -999.0), rtol=0, atol=0)
+            self.assertEqual(transaction.fallback is not None, ordinary)
+            if ordinary:
+                self.assertEqual(f.state.qsa_canonical_results[-1]["status"], "fallback")
+
+    def test_grouped_mixed_three_rounds_partial_and_compression(self):
+        chain = list(range(-1, 7))
+        branch = [-1, 0, 1, 1, 3, 0, 5, 6]
+        # Both global request orders, including the shorter branch request,
+        # exercise global token scatter and local journal-owner remapping.
+        for ratio in (4, 128):
+            for hnd in (False, True):
+                for reverse in (False, True):
+                    for first_counts in ((0, 3), (3, 0), (8, 6)):
+                        with self.subTest(ratio=ratio, hnd=hnd, reverse=reverse, counts=first_counts):
+                            roots = [126, 127] if ratio == 4 else [254, 255]
+                            initial = frame([chain, branch], roots, ratio, 1000)
+                            actual = initial_layer(initial, hnd)
+                            committed = ToySparseQSA(actual.caches(), hnd, ratio)
+                            for round_index in range(3):
+                                parents = [chain, branch] if (round_index % 2 == 0) != reverse else [branch, chain]
+                                f = frame(parents, roots, ratio, 1000 + round_index * 1000)
+                                f.state.qsa_chain_mode = "validate"
+                                f.state.qsa_chain_results = []
+                                transaction = QSAGroupedCanonicalTransaction(actual, f.batch, f.state, "validate")
+                                output = torch.full((17, 1), -999.0)
+                                transaction.run(f.metadata, f.hidden, f.positions, output, {})
+                                torch.testing.assert_close(output, oracle_outputs(committed, f, hnd), rtol=0, atol=0)
+                                counts = first_counts if round_index == 0 else (3, 4)
+                                paths = []
+                                for req, count in enumerate(counts):
+                                    # Select a legal path of requested length;
+                                    # branch tips 2/4 are a depth-three/four path.
+                                    if parents[req] == chain:
+                                        paths.append(list(range(count)))
+                                    else:
+                                        tip = max(range(f.widths[req]), key=lambda n: len(path_to(parents[req], n)))
+                                        paths.append(path_to(parents[req], tip)[:count])
+                                counts = tuple(map(len, paths))
+                                accepted = torch.full((2, 8), -1, dtype=torch.long)
+                                for req, path in enumerate(paths):
+                                    accepted[req, : len(path)] = torch.tensor(path)
+                                transaction.commit(accepted, torch.tensor(counts))
+                                self.assertEqual(f.state.qsa_canonical_results[-1]["status"], "passed")
+                                self.assertEqual(f.state.qsa_chain_results[-1]["status"], "passed")
+                                for req, path in enumerate(paths):
+                                    execute(committed, f, req, path)
+                                roots = [root + count for root, count in zip(roots, counts)]
 
     def test_two_rounds_with_rejection_and_compression_boundaries(self):
         chain = [list(range(-1, 7)) for _ in range(2)]

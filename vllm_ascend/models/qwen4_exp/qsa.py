@@ -2360,6 +2360,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     supports_dcp = True
     supports_qsa_terminal_fork = True
     supports_mtp_tree = True
+    supports_dflash_tree = True
     supports_qsa_tree_graph = False
     hisparse_cache: "HiSparseCacheHandle | None" = None
     qkv_proj: nn.Module
@@ -2542,23 +2543,27 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             self.fuse_indexer_projection = True
 
     def prepare_tree_step(self, batch: Any) -> None:
-        """Bind only the target layer's current terminal-fork transaction."""
+        """Bind the target's method-specific cache transaction for this batch."""
         self._qsa_tree_step = None
         tree = getattr(self, "tree_state", None)
         if tree is None or getattr(batch, "is_dummy", False) or not batch.num_draft_tokens:
             return
-        from .tree_qsa import QSATerminalForkStep
+        from .tree_qsa import QSAGeneralTreeStep, QSATerminalForkStep
 
-        step = QSATerminalForkStep(self, batch, tree)
-        if step.leaf_width <= 1 or not step.requests:
+        step = (
+            QSAGeneralTreeStep(self, batch, tree)
+            if getattr(tree, "mode", None) == "dflash"
+            else QSATerminalForkStep(self, batch, tree)
+        )
+        if not step.requests:
             return
         parallel = self.vllm_config.parallel_config
         if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
-            raise ValueError("QSA terminal trees require PCP=DCP=1")
+            raise ValueError("QSA trees require PCP=DCP=1")
         if self.hisparse_cache is not None or layer_kv_format(self) is not QSAKVCacheFormat.BF16:
-            raise ValueError("QSA terminal trees require BF16 KV without HiSparse")
+            raise ValueError("QSA trees require BF16 KV without HiSparse")
         if getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16) is not QSAIndexerFormat.BF16:
-            raise ValueError("QSA terminal trees require a BF16 indexer cache")
+            raise ValueError("QSA trees require a BF16 indexer cache")
         _, layout = resolve_qsa_kv_layout(self.kv_cache[0])
         self._qsa_tree_row_axis = 2 if layout == "PA_BNBD" else 1
         self._qsa_tree_step = step

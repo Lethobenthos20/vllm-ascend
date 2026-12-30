@@ -37,6 +37,30 @@ class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
         # TODO(vllm-project/vllm#71962): [PATCH] Reuse LiteTree parent storage when it supports per-request updates.
         self.spec_tree_parents = torch.arange(-1, budget, dtype=torch.int32, device=device).repeat(self.max_num_reqs, 1)
 
+    def set_attn(
+        self,
+        model_state: Any,
+        kv_cache_config: Any,
+        block_tables: Any,
+        target_input_buffers: Any,
+        target_attn_groups: Any,
+        kernel_block_sizes: list[int],
+    ) -> None:
+        # Native private-draft cache validation belongs to the base setup.
+        # Bind only afterwards, using this drafter's real depth K, never the
+        # target's expanded verification budget B.
+        super().set_attn(
+            model_state,
+            kv_cache_config,
+            block_tables,
+            target_input_buffers,
+            target_attn_groups,
+            kernel_block_sizes=kernel_block_sizes,
+        )
+        bind_depth = getattr(model_state, "bind_dflash_tree_depth", None)
+        if bind_depth is not None:
+            bind_depth(self.num_speculative_steps)
+
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
         self.tree_head = MegaTreeHead(self.model, self.candidate_size)

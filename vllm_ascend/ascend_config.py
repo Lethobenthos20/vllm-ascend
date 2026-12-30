@@ -739,6 +739,62 @@ class ExpertOffloadConfig:
         return self
 
 
+@config(config=ConfigDict(frozen=True, extra="forbid"))
+class DFlashAuxConfig:
+    """Independent PD auxiliary tails; disabled unless explicitly configured."""
+
+    enabled: bool = Field(default=False, strict=True)
+    source: Literal["hc_mean", "hc_mix"] | None = None
+    layer_ids: tuple[int, ...] = ()
+    hidden_size: int = Field(default=0, ge=0, strict=True)
+    window: int = Field(default=2048, ge=1, le=2048, strict=True)
+    shared_directory: str | None = None
+    namespace: str = "qwen4-dflash"
+    timeout_s: float = Field(default=60.0, gt=0, allow_inf_nan=False)
+
+    @field_validator("timeout_s", mode="before")
+    @classmethod
+    def _validate_timeout(cls, value):
+        if type(value) not in (int, float):
+            raise ValueError("dflash_aux_config.timeout_s must be a finite positive number")
+        return value
+
+    @field_validator("layer_ids", mode="before")
+    @classmethod
+    def _validate_layer_ids(cls, value):
+        if not isinstance(value, (tuple, list)) or any(type(i) is not int for i in value):
+            raise ValueError("dflash_aux_config.layer_ids requires resolved integer capture indices")
+        return tuple(value)
+
+    @model_validator(mode="after")
+    def _validate_enabled(self):
+        from pathlib import PurePosixPath
+
+        from vllm_ascend.distributed.kv_transfer.dflash_aux_protocol import validate_namespace
+
+        validate_namespace(self.namespace)
+        if self.enabled:
+            self.schema()
+            if not isinstance(self.shared_directory, str) or not PurePosixPath(self.shared_directory).is_absolute():
+                raise ValueError("DFlash auxiliary store requires an absolute shared container directory")
+        return self
+
+    def schema(self):
+        from vllm_ascend.models.qwen4_exp.dflash_aux import DFlashAuxSchema
+
+        return DFlashAuxSchema(self.source, self.layer_ids, self.hidden_size, self.window)
+
+
+def get_dflash_aux_config(vllm_config) -> DFlashAuxConfig:
+    """Parse the same typed opt-in before the AscendConfig singleton exists."""
+    additional = vllm_config.additional_config
+    if additional is None:
+        additional = {}
+    if not isinstance(additional, dict):
+        raise ValueError("DFlash aux requires a mapping additional_config")
+    return TypeAdapter(DFlashAuxConfig).validate_python(additional.get("dflash_aux_config", {}))
+
+
 @config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
@@ -991,6 +1047,7 @@ class AscendConfig:
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
+    dflash_aux_config: DFlashAuxConfig = dataclasses.field(default_factory=DFlashAuxConfig)
 
     # ---- derived fields: sentinel default, after-validator overwrites ----
     # This switches the prefill recurrence; keep opt-in until cold/cache-hit

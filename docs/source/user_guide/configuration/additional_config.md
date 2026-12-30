@@ -36,6 +36,7 @@ The following table lists additional configuration options available in vLLM Asc
 | Name                                | Type | Default | Description                                                                                               |
 |-------------------------------------|------|---------|-----------------------------------------------------------------------------------------------------------|
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
+| `dflash_aux_config` | dict | `{"enabled": false}` | Explicit Qwen4 PD auxiliary-tail capture/import using a same-host shared directory; independent of P's MTP outputs. See below. |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
@@ -628,12 +629,12 @@ requires more target KV and recurrent state storage. Use
 `"tree_spec_config": {}` to match the node count to the draft depth (15).
 Omit the entire `tree_spec_config` key to disable MegaTree.
 
-For experimental MTP tree GDN preprocessing, set
+For experimental target-tree GDN preprocessing, set
 `tree_spec_config.gdn_fused_preprocessing` (boolean, default `false`) to `true`.
 It retains Q/K normalization, sigmoid beta and decay-gate intermediates in FP32
 inside the tree recurrence. It requires BF16 QKV, FP32 recurrent state/constants,
-128-wide heads and the existing eager MTP tree capability checks. DFlash trees
-are rejected for this experimental option. Ordinary MTP native fusion is unchanged.
+128-wide heads and explicit target-state fused-GDN capability. Both MTP and
+DFlash2 use the same target-only option; ordinary native fusion is unchanged.
 `tree_spec_config.gdn_norm_epsilon` is a positive finite float (default `1e-6`)
 passed explicitly to the candidate normalization. This value is an experimental
 assumption; the native fused Python ABI does not expose its epsilon. Numerical
@@ -733,10 +734,48 @@ and can affect attention block-size alignment; measure these effects separately
 from speculative decoding benefits.
 
 
-## Experimental fused MTP-tree PLE convolution
+## DFlash PD auxiliary tails
+
+`dflash_aux_config` is an explicit opt-in for independent target auxiliary
+features, including a producer whose speculator remains MTP. Existing MTP aux
+outputs cannot describe a separately trained DFlash feature schema. The default
+does not capture, write or import these objects.
+
+Both roles must use the same `source` (`hc_mean` or `hc_mix`), resolved positive
+`layer_ids`, `hidden_size`, `window` (1–2048), `namespace`, and absolute
+`shared_directory` visible inside both containers. `timeout_s` is the positive
+finite native object-store read/write deadline (default 60). For example:
+
+```json
+{"dflash_aux_config":{"enabled":true,"source":"hc_mix","layer_ids":[20,24,28,32,36],"hidden_size":2048,"window":2048,"namespace":"qwen4-dflash","shared_directory":"/shared/dflash-aux","timeout_s":60}}
+```
+
+Indices are already resolved model capture indices, not unchecked checkpoint
+layer numbers. Select the source required by the draft checkpoint; `hc_mix` and
+`hc_mean` are different features. This path currently requires Mooncake pull,
+an eager producer capture implementation and the matching consumer importer.
+It is a development integration until end-to-end hardware validation is complete.
+
+P bounds local APC reuse at a legal checkpoint before the required tail so the
+tail is recomputed; upstream also disables external KV reads for this bounded
+request. This retains reuse of the earlier prefix. P's returned descriptor is
+only a locator bound to its request incarnation. D validates the manifest and
+every native BF16 object before projection, then waits for the device event
+before using the private draft bank. Serialization callbacks are not ACKs.
+Only aux-enabled Qwen4 DFlash draft groups use native
+`rebuilt_by_replay=True` to disable local draft-prefix sharing and retain at
+least one extra token so the complete `[E-window,E)` history has writable
+private slots. Target APC and ordinary MTP policies are preserved. Partial-tail
+copy-on-write alone does not make the entire imported history exclusive.
+
+The shared directory holds immutable request-incarnation objects; deployment
+owners must retain objects until all readers finish and clean up expired data.
+
+
+## Experimental fused target-tree PLE convolution
 
 `tree_spec_config.ple_fused_convolution` is a strict boolean, default `false`.
-For supported eager BF16 MTP trees, opting in replaces only the PLE tree output
+For supported eager BF16 MTP or DFlash2 target trees, opting in replaces only the PLE tree output
 calculation with the separate single-launch candidate. Existing history gathering
 and APC/accepted-path commit remain unchanged. With an outer residual, the
 operator includes both residual additions; callers do not add them a second time.
@@ -752,10 +791,10 @@ validation and whole-model lifecycle/performance checks must finish before use.
 Default-off requests keep the existing Torch tree path.
 
 
-The MTP-only check is a temporary caller-validation scope, not a limitation of
-this tree kernel's arbitrary-parent topology. Future Qwen4 DFlash tree execution
-also needs this PLE operator; extending the option requires explicit DFlash
-capability/metadata, lifecycle and acceptance-commit validation before relaxing
-the configuration guard. Existing `tree_spec_config` fields, including any
-`gdn_fused_preprocessing` and normalization parameters, must be retained when
-integrating this independent patch.
+The target model state must explicitly advertise the corresponding
+`supports_fused_tree_ple` or `supports_fused_tree_gdn` capability. These options
+are independent of whether the proposer is MTP or DFlash2; general DFlash tree,
+APC and eager-execution requirements still apply. Qwen4 provides the capability,
+but standalone MTP-operator evidence does not establish DFlash model accuracy or
+PD auxiliary-tail coverage. Missing auxiliary objects, incomplete spans, private
+slot violations and incomplete device events remain errors.

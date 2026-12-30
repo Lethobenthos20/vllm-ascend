@@ -457,6 +457,7 @@ class MooncakeBaseConnectorScheduler:
         ):
             raise ValueError("Mooncake KVPP cannot be combined with per-layer sequence sharding")
         self.need_truncate = self._needs_prefill_token_truncation()
+        self._dflash_aux_config = getattr(self.ascend_config, "dflash_aux_config", None)
         self._logged_mamba_allocation = False
 
         logger.info("Initializing Mooncake Scheduler %s", engine_id)
@@ -564,6 +565,18 @@ class MooncakeBaseConnectorScheduler:
         # Truncate before local prefix-cache lookup so its hit count stays
         # consistent with the prompt length used by the scheduler.
         params = request.kv_transfer_params
+        aux_config = getattr(self, "_dflash_aux_config", None)
+        if aux_config is not None and aux_config.enabled:
+            from vllm_ascend.distributed.kv_transfer.dflash_aux_protocol import prepare_scheduler_request
+
+            prepare_scheduler_request(
+                request,
+                aux_config,
+                self.kv_cache_config,
+                producer=self.kv_transfer_config.is_kv_producer,
+                consumer=self.kv_transfer_config.is_kv_consumer,
+                need_truncate=self.need_truncate,
+            )
         if params is not None and params.get("do_remote_decode") and self.need_truncate:
             truncate_request_for_prefill(
                 request,

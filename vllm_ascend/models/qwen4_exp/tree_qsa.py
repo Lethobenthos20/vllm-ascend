@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""Eager branch transactions for QSA terminal-fork verification.
+"""Eager branch transactions for QSA tree verification.
 
 Sibling queries use the existing sparse indexer and GBSA against the same
 parent cache state. Only the accepted leaf is committed. This reference path
@@ -230,7 +230,7 @@ class QSATerminalForkStep:
             if value is None or name == "prepared_input":
                 selected[name] = None
             elif name == "select_rows":
-                raise ValueError("QSA terminal trees cannot use MTP prefill row compaction")
+                raise ValueError("QSA tree transactions cannot use MTP prefill row compaction")
             else:
                 selected[name] = value.index_select(0, rows)
         local_output = output.new_empty((rows.shape[0], *output.shape[1:]))
@@ -314,3 +314,138 @@ class QSATerminalForkStep:
         leaf = torch.where(accepted, leaf, -1)
         for journal in self.journals:
             journal.commit(leaf)
+
+
+class QSATreeRowJournal:
+    """Snapshot unique mutable rows and retain their batch-request ownership.
+
+    Siblings write the same logical positions. Journal each physical row once
+    rather than issuing conflicting indexed writes or cloning prefix pages.
+    Allocator CoW must already make every mutable row request-private.
+    """
+
+    def __init__(self, cache, slots, owners, *, row_axis=1):
+        valid = torch.nonzero(slots >= 0, as_tuple=False).flatten()
+        slots, inverse = torch.unique(slots.index_select(0, valid), sorted=True, return_inverse=True)
+        self.owners = torch.empty(slots.shape[0], dtype=torch.long, device=slots.device)
+        # Duplicate destinations have the same owner by the private-tail
+        # allocation contract, so this integer scatter is idempotent.
+        self.owners.scatter_(0, inverse, owners.index_select(0, valid).long())
+        self.rows = PageRowJournal(cache, slots, row_axis=row_axis)
+
+    def restore_nodes(self, nodes):
+        self.rows.commit(nodes.index_select(0, self.owners))
+
+    def save_node(self):
+        self.rows.save_leaf()
+
+    def restore_initial(self):
+        self.rows.restore_parent()
+
+
+# TODO: Replace the node-serial reference when the sparse indexer and GBSA
+# expose ancestor masks together with branch-local cache stores.
+class QSAGeneralTreeStep(QSATerminalForkStep):
+    """Correctness reference for per-request, runtime-generated parent trees.
+
+    Each topologically ordered query executes the existing sparse indexer and
+    GBSA from its own parent's cache snapshot. Snapshots contain only unique
+    actual write rows. Shared committed prefix pages are never copied. This
+    deliberately serializes the node axis, not requests, and remains eager-only.
+    Runtime parent validation and RoPE depth adjustment belong to the existing
+    SpecTreeInputs producer, as for PLE/GDN tree metadata.
+    """
+
+    def __init__(self, layer: Any, batch: Any, tree: Any):
+        self.layer = layer
+        self.batch = batch
+        self.tree = tree
+        parents = batch.spec_tree_parents
+        if parents.ndim != 2 or parents.shape[0] < batch.num_reqs:
+            raise ValueError("QSA runtime parents must have one matrix row per batch request")
+        if parents.dtype not in (torch.int32, torch.int64):
+            raise ValueError("QSA runtime parent indices must be integer tensors")
+        self.slots = parents.shape[1]
+        self.max_depth = int(getattr(tree, "max_depth", self.slots - 1))
+        if not 0 <= self.max_depth < self.slots:
+            raise ValueError("QSA maximum tree depth must fit its node budget")
+        self.starts = batch.query_start_loc_np[: batch.num_reqs + 1].tolist()
+        self.widths = [self.starts[i + 1] - self.starts[i] for i in range(batch.num_reqs)]
+        if any(tree.counts_host[i] >= 0 and self.widths[i] > self.slots for i in range(batch.num_reqs)):
+            raise ValueError("QSA tree query exceeds its allocated node budget")
+        self.requests = [i for i in range(batch.num_reqs) if tree.counts_host[i] >= 0 and self.widths[i] > 0]
+        self.ordinary = [i for i in range(batch.num_reqs) if tree.counts_host[i] < 0 and self.widths[i] > 0]
+        self.journals: list[QSATreeRowJournal] = []
+        self._request_indices = None
+
+    def _make_tree_journals(self, metadata, positions):
+        from vllm.models.qwen4_exp.common.qsa_indexer import circular_qsa_slot_mapping
+
+        layer = self.layer
+        _, _, view = self._stage(metadata, self.requests, None, positions)
+        main = view[layer.layer_name]
+        raw = view[layer.indexer.raw_key_cache.prefix]
+        compressed = view[layer.indexer.compressed_key_cache.prefix]
+        # A flattened tree is not a contiguous circular-ring write sequence.
+        # Do not trim rows according to physical query offsets: many physical
+        # nodes can have one logical depth and therefore one shared write row.
+        raw_slots = circular_qsa_slot_mapping(
+            raw.block_table, raw.token_to_req, raw.logical_positions, raw.storage_block_size
+        )
+        raw_slots = torch.where(main.slot_mapping >= 0, raw_slots, -1)
+        owners = raw.token_to_req.long()
+        journals = [
+            QSATreeRowJournal(cache, main.slot_mapping, owners, row_axis=layer._qsa_tree_row_axis)
+            for cache in layer.kv_cache
+        ]
+        journals.append(QSATreeRowJournal(layer.indexer.raw_key_cache.key_cache, raw_slots, owners))
+        rope = layer.indexer.raw_key_cache.rope_position_cache
+        if rope is not None:
+            journals.append(QSATreeRowJournal(rope, raw_slots, owners))
+        journals.append(QSATreeRowJournal(layer.indexer.compressed_key_cache.kv_cache, compressed.slot_mapping, owners))
+        return journals
+
+    def run(self, metadata, hidden_states, positions, output, kwargs):
+        output.zero_()
+        if self.ordinary:
+            rows, selected_positions, view = self._stage(metadata, self.ordinary, None, positions)
+            self._call(rows, selected_positions, view, hidden_states, output, kwargs)
+        if not self.requests:
+            return
+        if hasattr(torch, "npu") and torch.npu.is_current_stream_capturing():
+            raise ValueError("QSA general tree transactions require eager execution")
+        if self.batch.spec_tree_parents.device != positions.device:
+            raise ValueError("QSA runtime parents and query positions must be on the same device")
+        raw = metadata[self.layer.indexer.raw_key_cache.prefix]
+        depth_bound = min(self.max_depth, max(self.widths[request] for request in self.requests) - 1)
+        if depth_bound + int(self.layer.indexer.compress_ratio) > raw.storage_block_size:
+            raise ValueError("QSA tree raw ring must retain the complete path and open compression group")
+        indices = torch.tensor(self.requests, dtype=torch.long, device=positions.device)
+        parents = self.batch.spec_tree_parents.index_select(0, indices)
+        self.journals = self._make_tree_journals(metadata, positions)
+        self._request_indices = indices
+        for node in range(max(self.widths[request] for request in self.requests)):
+            active = [request for request in self.requests if self.widths[request] > node]
+            present = torch.tensor(
+                [self.widths[request] > node for request in self.requests], dtype=torch.bool, device=positions.device
+            )
+            parent = torch.where(present, parents[:, node], -1).long()
+            for journal in self.journals:
+                journal.restore_nodes(parent)
+            rows, selected_positions, view = self._stage(metadata, active, [node], positions)
+            self._call(rows, selected_positions, view, hidden_states, output, kwargs)
+            for journal in self.journals:
+                journal.save_node()
+        for journal in self.journals:
+            journal.restore_initial()
+
+    def commit(self, path: torch.Tensor, num_sampled: torch.Tensor) -> None:
+        if self._request_indices is None:
+            return
+        indices = self._request_indices
+        counts = num_sampled.index_select(0, indices)
+        selected_path = path.index_select(0, indices)
+        end = selected_path.gather(1, (counts - 1).clamp(0, selected_path.shape[1] - 1).long()[:, None]).squeeze(1)
+        end = torch.where(counts > 0, end, -1)
+        for journal in self.journals:
+            journal.restore_nodes(end)

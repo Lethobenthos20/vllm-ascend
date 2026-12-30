@@ -54,6 +54,11 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     supports_mtp_tree = True
     # A development capability gate; device/APC correctness is validated separately.
     supports_mtp_tree_prefix_caching = True
+    # The method-specific QSA backend is checked before constructing this state.
+    supports_dflash_tree = True
+    supports_dflash_tree_prefix_caching = True
+    supports_fused_tree_gdn = True
+    supports_fused_tree_ple = True
 
     _skip_spec_cpu_length_sync: bool
     ngram_context: torch.Tensor
@@ -290,15 +295,19 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         from .tree_state import Qwen4TreeState
 
         if not config.model_config.enforce_eager:
-            raise ValueError("Qwen4 MTP tree reference verification requires enforce_eager=True")
-        # The speculator binds the original MTP depth after target allocation.
+            raise ValueError("Qwen4 tree reference verification requires enforce_eager=True")
+        method = config.speculative_config.method
+        if method not in ("mtp", "dflash"):
+            raise ValueError("Qwen4 tree verification requires MTP or DFlash")
+        # Only MTP binds static topology. DFlash keeps the live GPU parents.
         depth = config.speculative_config.num_speculative_tokens
         slots = config.num_speculative_tokens + 1
         if depth < 1 or depth >= slots:
-            raise ValueError("invalid Qwen4 MTP tree draft depth or node budget")
+            raise ValueError("invalid Qwen4 tree draft depth or node budget")
         qsa = [layer for layer in model.modules() if isinstance(layer, AscendQwen4ExpQSAAttention)]
-        if any(not getattr(layer, "supports_mtp_tree", False) for layer in qsa):
-            raise ValueError("Qwen4 QSA tree cache transactions are not available")
+        capability = "supports_mtp_tree" if method == "mtp" else "supports_dflash_tree"
+        if any(not getattr(layer, capability, False) for layer in qsa):
+            raise ValueError(f"Qwen4 QSA {method} tree cache transactions are not available")
         self.tree = Qwen4TreeState(config, device, slots, depth)
         self._mtp_tree_topology_bound = False
         self.tree.qsa_layers = qsa
@@ -342,17 +351,33 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             )
 
     def bind_mtp_tree_topology(self, parents, depths):
-        if self.tree is None or len(parents) != self.tree.slots or len(depths) != self.tree.slots:
+        if self.tree is None or self.tree.mode != "mtp":
+            raise ValueError("static MTP topology cannot be bound to a dynamic DFlash tree")
+        if len(parents) != self.tree.slots or len(depths) != self.tree.slots:
             raise ValueError("MTP topology must match the allocated Qwen4 tree budget")
         self.tree.parents_host = tuple(parents)
         self.tree.depths_host = tuple(depths)
+        self.tree.max_depth = max(depths)
         self._mtp_tree_topology_bound = True
 
+    def bind_dflash_tree_depth(self, depth):
+        """Optionally bound QSA journals using the actual draft's step count.
+
+        Target config num_speculative_tokens is B after target_config, so it
+        must never be treated as the original draft depth K. The speculator
+        may pass its real K; otherwise slots-1 remains a safe upper bound.
+        """
+        if self.tree is None or self.tree.mode != "dflash":
+            raise ValueError("DFlash depth requires a dynamic DFlash tree state")
+        if type(depth) is not int or not 1 <= depth < self.tree.slots:
+            raise ValueError("DFlash depth must fit the allocated tree budget")
+        self.tree.max_depth = depth
+
     def record_tree_step(self, batch, prefill, num_reqs, capture, slots):
-        if not getattr(self, "_mtp_tree_topology_bound", False) and not batch.is_dummy:
-            raise ValueError("Qwen4 MTP tree topology must be bound before verification")
         if self.tree is None:
             raise ValueError("Qwen4 tree state has not been initialized")
+        if self.tree.mode == "mtp" and not getattr(self, "_mtp_tree_topology_bound", False) and not batch.is_dummy:
+            raise ValueError("Qwen4 MTP tree topology must be bound before verification")
         if self.tree.prefix_caching:
             # The pre-copy may have reset acceptance to the neutral offset.
             mapping = batch.idx_mapping[: batch.num_reqs].long()

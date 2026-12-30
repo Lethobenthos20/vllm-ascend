@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Qwen4-specific tree verification state; PLE is not a GDN layer."""
 
+from copy import copy
+
 import numpy as np
 import torch
 
@@ -12,8 +14,17 @@ from vllm_ascend.worker.v2.spec_decode.tree_utils.tree import AscendTreeState
 class Qwen4TreeState(AscendTreeState):
     def __init__(self, config, device, slots, depth):
         super().__init__(config, device, slots)
-        self.parents_host = tuple([-1] + list(range(depth)) + [depth - 1] * (slots - depth - 1))
-        self.depths_host = tuple(range(depth + 1)) + (depth,) * (slots - depth - 1)
+        self.mode = config.speculative_config.method
+        if self.mode not in ("mtp", "dflash"):
+            raise ValueError("Qwen4 tree state supports only MTP or DFlash trees")
+        # DFlash proposals have per-request, per-step device parents. Never
+        # substitute MTP's static terminal-fork geometry for those parents.
+        self.parents_host = None
+        self.depths_host = None
+        self.max_depth = slots - 1
+        if self.mode == "mtp":
+            self.parents_host = tuple([-1] + list(range(depth)) + [depth - 1] * (slots - depth - 1))
+            self.depths_host = tuple(range(depth + 1)) + (depth,) * (slots - depth - 1)
         self.batch = None
         self.positions = None
         self.counts_host = ()
@@ -34,9 +45,21 @@ class Qwen4TreeState(AscendTreeState):
 
     def record(self, batch, prefill, num_reqs, capture, slots):
         if capture:
-            raise ValueError("Qwen4 MTP tree reference verification requires eager execution")
+            raise ValueError("Qwen4 tree reference verification requires eager execution")
+        parents = batch.spec_tree_parents
+        if (
+            parents is None
+            or parents.ndim != 2
+            or parents.shape[0] < batch.num_reqs
+            or parents.shape[1] != self.slots
+            or parents.dtype not in (torch.int32, torch.int64)
+            or parents.device != batch.positions.device
+        ):
+            raise ValueError("Qwen4 tree verification requires one fixed-width integer parent row per request")
         counts = np.diff(batch.query_start_loc_np[: num_reqs + 1]).astype(np.int32) - 1
         counts[: batch.num_reqs][prefill] = -1
+        if np.any(counts[: batch.num_reqs] >= self.slots):
+            raise ValueError("Qwen4 tree query width exceeds the allocated node budget")
         self.batch = batch
         self.positions = batch.positions
         self.counts_host = tuple(int(x) for x in counts[: batch.num_reqs])
@@ -57,9 +80,13 @@ class Qwen4TreeState(AscendTreeState):
         if self.prefix_caching:
             self._linearize_gdn_state(batch, path)
         elif self.slot_mappings is None:
-            self.history[batch.idx_mapping] = self.initial
+            self.history[batch.idx_mapping[: batch.num_reqs]] = self.initial
         else:
-            self.gdn_commit.commit(batch, num_sampled)
+            # A padded runner mapping may contain dummy owners after real
+            # requests. The sampler's path/count rows contain real requests only.
+            active = copy(batch)
+            active.idx_mapping = batch.idx_mapping[: batch.num_reqs]
+            self.gdn_commit.commit(active, num_sampled[: batch.num_reqs])
 
     def _linearize_gdn_state(self, batch, path):
         from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first

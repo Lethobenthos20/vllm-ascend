@@ -53,10 +53,7 @@ class TreeSpecConfig:
         is_mtp = spec is not None and spec.method == "mtp"
         if self.gdn_batched_apc_linearization and not is_mtp:
             raise ValueError("Batched GDN APC linearization currently requires MTP tree verification")
-        if self.gdn_fused_preprocessing and not is_mtp:
-            raise ValueError("Fused tree GDN preprocessing currently requires MTP tree verification")
-        if self.ple_fused_convolution and not is_mtp:
-            raise ValueError("Fused tree PLE convolution currently requires MTP tree verification")
+        capability_dflash = False
         if is_mtp:
             self._validate_mtp_runtime(vllm_config)
         elif (
@@ -66,11 +63,10 @@ class TreeSpecConfig:
             or "DFlash2DraftModel" not in (draft.architectures or ())
         ):
             raise ValueError("Tree speculation requires a DFlash2 or supported MTP draft model")
-        target = vllm_config.model_config
-        if not is_mtp and (
-            "Qwen3_5ForConditionalGeneration" not in target.architectures or target.dtype != torch.bfloat16
-        ):
-            raise ValueError("MegaTree requires a BF16 Qwen3.x hybrid target")
+        if not is_mtp:
+            capability_dflash = self._validate_dflash_runtime(vllm_config)
+        if self.gdn_fused_preprocessing or self.ple_fused_convolution:
+            self._validate_fused_tree_runtime(vllm_config)
         # ``budget`` is the maximum number of nodes in the verification tree,
         # while ``num_speculative_tokens`` controls the draft model's sequential
         # depth.  They are independent knobs.  Keep the depth configurable and
@@ -90,8 +86,53 @@ class TreeSpecConfig:
             raise ValueError("MegaTree does not support decode context parallelism")
         if getattr(vllm_config.cache_config, "use_replayssm", False):
             raise ValueError("MegaTree requires standard GDN state storage")
-        if vllm_config.cache_config.enable_prefix_caching and not is_mtp:
+        if vllm_config.cache_config.enable_prefix_caching and not is_mtp and not capability_dflash:
             raise ValueError("MegaTree requires --no-enable-prefix-caching")
+
+    def _validate_dflash_runtime(self, vllm_config: VllmConfig) -> bool:
+        """Keep the legacy target path; require explicit support on other models.
+
+        The capability belongs to the model state that owns attention and
+        recurrent-state transactions. An architecture name alone cannot prove
+        support for DFlash's general per-request tree topology or APC copies.
+        """
+        target = vllm_config.model_config
+        if target.dtype != torch.bfloat16:
+            raise ValueError("DFlash trees require a BF16 target")
+        if "Qwen3_5ForConditionalGeneration" in (target.architectures or ()):
+            # Preserve the existing Qwen3.5 graph path and its no-APC contract.
+            return False
+
+        from vllm.model_executor.model_loader import get_model_cls
+
+        model_cls = get_model_cls(target)
+        get_state = getattr(model_cls, "get_model_state_cls", None)
+        state_cls = get_state() if get_state is not None else None
+        if not getattr(state_cls, "supports_dflash_tree", False):
+            raise ValueError("DFlash trees require explicit target model state support for general tree verification")
+        if vllm_config.cache_config.enable_prefix_caching and not getattr(
+            state_cls, "supports_dflash_tree_prefix_caching", False
+        ):
+            raise ValueError("DFlash trees require explicit target state support for prefix caching")
+        spec = vllm_config.speculative_config
+        assert spec is not None
+        if not target.enforce_eager or spec.enforce_eager is False:
+            raise ValueError("Capability-based DFlash trees currently require eager target and draft execution")
+        return True
+
+    def _validate_fused_tree_runtime(self, vllm_config: VllmConfig) -> None:
+        """Fusion support belongs to the target state, independent of proposer."""
+        from vllm.model_executor.model_loader import get_model_cls
+
+        model_cls = get_model_cls(vllm_config.model_config)
+        get_state = getattr(model_cls, "get_model_state_cls", None)
+        state_cls = get_state() if get_state is not None else None
+        for enabled, capability, name in (
+            (self.gdn_fused_preprocessing, "supports_fused_tree_gdn", "GDN preprocessing"),
+            (self.ple_fused_convolution, "supports_fused_tree_ple", "PLE convolution"),
+        ):
+            if enabled and not getattr(state_cls, capability, False):
+                raise ValueError(f"Fused tree {name} requires explicit target state support")
 
     def _validate_mtp_runtime(self, vllm_config: VllmConfig) -> None:
         """Require an explicit target implementation, not an architecture-name bypass."""

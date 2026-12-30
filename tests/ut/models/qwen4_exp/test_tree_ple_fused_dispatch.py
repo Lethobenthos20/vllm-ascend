@@ -108,7 +108,7 @@ class TreePLEFusedDispatchTest(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 self.transaction(NS(), use_fused_convolution=value)
 
-    def test_typed_config_default_invalid_bool_and_non_mtp_gate(self):
+    def test_typed_config_default_invalid_bool_and_unsupported_draft_gate(self):
         from typing import Literal
 
         from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
@@ -137,7 +137,7 @@ class TreePLEFusedDispatchTest(unittest.TestCase):
         enabled = adapter.validate_python({"ple_fused_convolution": True})
         self.assertTrue(enabled.ple_fused_convolution)
         for spec in (None, NS(method="ngram", draft_model_config=None), NS(method="dflash", draft_model_config=None)):
-            with self.subTest(spec=spec), self.assertRaisesRegex(ValueError, "requires MTP"):
+            with self.subTest(spec=spec), self.assertRaisesRegex(ValueError, "DFlash2 or supported MTP"):
                 enabled.validate_runtime(NS(speculative_config=spec))
 
 

@@ -65,6 +65,8 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
 
     def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: "KVCacheConfig") -> None:
         super().__init__(vllm_config, engine_id, kv_cache_config)
+        if self._dflash_aux_config is not None and self._dflash_aux_config.enabled:
+            raise ValueError("DFlash auxiliary handoff currently requires the Mooncake pull connector")
         self._window_alignment, self._retained_window_groups = self._resolve_retained_window_groups()
         self._metadata_thread: MooncakePushMetadataThread | None = None
         self._reqs_pending_recv: dict[str, tuple[Request, BlockIds, int]] = {}

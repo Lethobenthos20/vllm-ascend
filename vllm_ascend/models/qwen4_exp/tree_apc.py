@@ -129,6 +129,23 @@ def gather_tree_accepted(accepted_by_request, idx_mapping, counts_host):
     return batch, batch.index_select(0, rows)
 
 
+def gdn_identity_prefix_rows(counts_host, packed_host):
+    """Classify actual APC-visible prefixes from one batched host transfer."""
+    result = []
+    for count, packed in zip(counts_host, packed_host):
+        accepted, path = int(packed[0]), packed[1:]
+        if not 0 <= accepted <= count + 1:
+            raise ValueError("GDN APC accepted count exceeds actual query width")
+        # APC clamps count0 to root. Padding -1 also selects root in the
+        # reference, but arbitrary nonroot padding cannot be skipped safely.
+        observed = max(accepted, 1)
+        nodes = [int(node) for node in path[:observed]]
+        if accepted == 0:
+            nodes = [max(0, min(node, count)) for node in nodes]
+        result.append(count > 0 and nodes == list(range(observed)))
+    return tuple(result)
+
+
 def validate_gdn_canonical_skip(conv, temporal, pages, path, width, dim_first, accepted):
     """Compare logical APC-visible state against the real reorder on clones.
 

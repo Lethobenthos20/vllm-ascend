@@ -137,21 +137,87 @@ class TestGDNAPCCanonicalSkip(unittest.TestCase):
                             torch.testing.assert_close(a, c, rtol=0, atol=0)
                             torch.testing.assert_close(b, d, rtol=0, atol=0)
                         if candidate_mode == "validate":
-                            self.assertEqual(len(candidate.gdn_apc_results), 1)
-                            self.assertEqual(candidate.gdn_apc_results[0]["status"], "passed")
+                            self.assertEqual(len(candidate.gdn_apc_results), sum(candidate.gdn_apc_identity_rows))
+                            self.assertTrue(all(result["status"] == "passed" for result in candidate.gdn_apc_results))
                     # A later ordinary/prefill frame must clear cached eligibility.
                     candidate.record(batch, [True, False], 2, False, None)
                     self.assertEqual(candidate.gdn_apc_canonical_rows, ())
 
-    def test_validate_rejects_nonidentity_accepted_path(self):
-        tree = self.state("validate", False)
-        batch = fixtures.TestGeneralTreeState().batch()
-        batch.spec_tree_parents[:2].copy_(torch.arange(-1, 8).repeat(2, 1))
-        tree.record(batch, [False, False], 2, False, None)
-        path = torch.arange(9).repeat(2, 1)
-        path[0, 1] = 0
-        with self.assertRaisesRegex(ValueError, "identity prefix"):
-            tree._linearize_gdn_state(batch, path, torch.tensor([3, 3]))
+    def test_branched_identity_prefixes_and_nonidentity_reference(self):
+        from vllm_ascend.models.qwen4_exp.tree_apc import gdn_identity_prefix_rows
+
+        self.assertEqual(
+            gdn_identity_prefix_rows(
+                (8,) * 7,
+                [
+                    [0, -1, -1, -1],
+                    [1, 0, -1, -1],
+                    [2, 0, 1, -1],
+                    [3, 0, 1, 2],
+                    [3, 0, 1, 3],
+                    [2, 0, 2, -1],
+                    [0, 2, -1, -1],
+                ],
+            ),
+            (True, True, True, True, False, False, False),
+        )
+        spine_fork = [-1, 0, 1, 1, 3, 0, 5, 6, 3]
+        fork = [-1, 0, 0, 1, 2, 2, 4, 5, 3]
+        for dim_first in (False, True):
+            for mode in ("validate", "enabled"):
+                baseline, candidate = self.state("off", dim_first), self.state(mode, dim_first)
+                seeds = [
+                    (torch.arange(6).reshape(3, 2).to(torch.bfloat16) / 8, torch.eye(2) * (r + 1)) for r in range(2)
+                ]
+                actual_seeds = [(a.clone(), b.clone()) for a, b in seeds]
+                cases = [
+                    ([fork, spine_fork], [[], [0]], (True, True)),
+                    ([spine_fork, fork], [[0, 1, 2], [0, 2, 4]], (True, False)),
+                    ([fork, spine_fork], [[0, 1], [0, 1, 3]], (True, False)),
+                ]
+                for round_index, (parents, paths, eligible) in enumerate(cases):
+                    batch = fixtures.TestGeneralTreeState().batch()
+                    batch.spec_tree_parents[:2].copy_(torch.tensor(parents))
+                    for state in (baseline, candidate):
+                        state.record(batch, [False, False], 2, False, None)
+                    expected = self.produce(baseline, dim_first, parents, seeds, round_index)
+                    actual = self.produce(candidate, dim_first, parents, actual_seeds, round_index)
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                    path = torch.full((2, 9), -1, dtype=torch.long)
+                    counts = list(map(len, paths))
+                    for request, nodes in enumerate(paths):
+                        path[request, : len(nodes)] = torch.tensor(nodes)
+                    with patch(
+                        "vllm.model_executor.layers.mamba.mamba_utils.is_conv_state_dim_first", return_value=dim_first
+                    ):
+                        for state in (baseline, candidate):
+                            state._linearize_gdn_state(batch, path, torch.tensor(counts))
+                    self.assertEqual(candidate.gdn_apc_identity_rows, eligible)
+                    if mode == "validate":
+                        self.assertEqual(len(candidate.gdn_apc_results), sum(eligible))
+                        self.assertTrue(all(r["status"] == "passed" for r in candidate.gdn_apc_results))
+                    # Nonidentity requests must retain every original reorder,
+                    # not merely the accepted-window equality used for skips.
+                    for request, skip in enumerate(eligible):
+                        if not skip:
+                            torch.testing.assert_close(
+                                self.canonical(candidate, dim_first, request),
+                                self.canonical(baseline, dim_first, request),
+                                rtol=0,
+                                atol=0,
+                            )
+                            pages = candidate.gdn_metadata["gdn"].spec_state_indices_tensor[request]
+                            torch.testing.assert_close(
+                                candidate.gdn_layers[0].kv_cache[1][pages],
+                                baseline.gdn_layers[0].kv_cache[1][pages],
+                                rtol=0,
+                                atol=0,
+                            )
+                    seeds = self.observe_and_copy(baseline, dim_first, counts)
+                    actual_seeds = self.observe_and_copy(candidate, dim_first, counts)
+                    for (a, b), (c, d) in zip(seeds, actual_seeds):
+                        torch.testing.assert_close(a, c, rtol=0, atol=0)
+                        torch.testing.assert_close(b, d, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

@@ -80,11 +80,7 @@ class Qwen4TreeState(AscendTreeState):
         self.gdn_apc_results = []
         if (
             self.mode == "dflash"
-            and (
-                self.qsa_chain_mode != "off"
-                or self.qsa_canonical_mode != "off"
-                or getattr(self, "gdn_apc_canonical_mode", "off") != "off"
-            )
+            and (self.qsa_chain_mode != "off" or self.qsa_canonical_mode != "off")
             and batch.num_draft_tokens
             and all(count >= 0 for count in self.counts_host)
         ):
@@ -129,25 +125,26 @@ class Qwen4TreeState(AscendTreeState):
         from .tree_apc import linearize_gdn_tree_batch, linearize_gdn_tree_state
 
         mode = getattr(self, "gdn_apc_canonical_mode", "off")
-        skip = getattr(self, "gdn_apc_canonical_rows", ()) if self.mode == "dflash" else ()
-        if mode == "off" or not self.prefix_caching:
-            skip = ()
-        # The enabled path relies on the sampler's accepted ancestor-path
-        # contract. Only validation reads counts/path to host, once per commit,
-        # never once per GDN layer.
-        accepted_host = None
-        if mode == "validate" and any(skip):
+        skip, accepted_host = (), None
+        if mode != "off" and self.mode == "dflash" and self.prefix_caching and all(c >= 0 for c in self.counts_host):
             if num_sampled is None:
-                raise ValueError("Canonical GDN APC validation requires accepted counts")
-            accepted_host = num_sampled[: len(self.counts_host)].detach().cpu().tolist()
-            paths_host = path[: len(self.counts_host)].detach().cpu().tolist()
-            for row, eligible in enumerate(skip):
-                if eligible:
-                    accepted = int(accepted_host[row])
-                    if not 0 <= accepted <= self.counts_host[row] + 1:
-                        raise ValueError("Canonical GDN APC accepted count exceeds query width")
-                    if paths_host[row][:accepted] != list(range(accepted)):
-                        raise ValueError("Canonical GDN APC accepted path must be an identity prefix")
+                raise ValueError("GDN APC identity-prefix skip requires accepted counts")
+            # One bounded batched transfer per commit, shared by every GDN
+            # layer. Enabled mode also reads the actual accepted path: a
+            # branched tree may still accept only an identity spine prefix.
+            packed = (
+                torch.cat(
+                    (num_sampled[: len(self.counts_host), None].to(path.dtype), path[: len(self.counts_host)]), dim=1
+                )
+                .detach()
+                .cpu()
+                .tolist()
+            )
+            from .tree_apc import gdn_identity_prefix_rows
+
+            skip = gdn_identity_prefix_rows(self.counts_host, packed)
+            accepted_host = [int(row[0]) for row in packed]
+        self.gdn_apc_identity_rows = skip
         batched = self.gdn_batched_apc and len(self.counts_host) > 1 and all(c > 0 for c in self.counts_host)
         if batched and self.gdn_apc_group_key != self.counts_host:
             grouped = {}

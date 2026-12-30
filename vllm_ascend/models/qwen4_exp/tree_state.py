@@ -216,7 +216,16 @@ class Qwen4TreeState(AscendTreeState):
                 # index_select/index_copy avoid advanced-index views on padded NPU pages.
                 conv, temporal = layer.kv_cache
                 index = pages[:1].long()
-                page = conv.index_select(0, index)
+                strided_conv = getattr(self, "gdn_strided_page_copy", False)
+                if strided_conv:
+                    from vllm_ascend.ops.triton.strided_page_copy import (
+                        can_copy_strided_pages,
+                        gather_strided_pages,
+                        scatter_strided_pages,
+                    )
+
+                    strided_conv = can_copy_strided_pages(conv, index)
+                page = gather_strided_pages(conv, index) if strided_conv else conv.index_select(0, index)
                 canonical = page[0].transpose(0, 1) if is_conv_state_dim_first() else page[0]
                 linearize_gdn_tree_state(
                     canonical,
@@ -226,4 +235,7 @@ class Qwen4TreeState(AscendTreeState):
                     self.width,
                     use_strided_page_copy=getattr(self, "gdn_strided_page_copy", False),
                 )
-                conv.index_copy_(0, index, page)
+                if strided_conv:
+                    scatter_strided_pages(conv, index, page)
+                else:
+                    conv.index_copy_(0, index, page)

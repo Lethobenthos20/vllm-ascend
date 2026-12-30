@@ -28,11 +28,11 @@ class TestGDNPageCopyWiring(unittest.TestCase):
         events = []
 
         def gather(cache, indices):
-            events.append("gather")
+            events.append(("gather", id(cache)))
             return cache.index_select(0, indices).clone()
 
         def scatter(cache, indices, values):
-            events.append("scatter")
+            events.append(("scatter", id(cache)))
             cache.index_copy_(0, indices, values)
 
         backend.gather_strided_pages = gather
@@ -80,7 +80,15 @@ class TestGDNPageCopyWiring(unittest.TestCase):
                             self.assertEqual(bool(events), supported)
                             if supported:
                                 # Every transaction gathers all relevant sources before writes.
-                                self.assertEqual(events.count("gather"), events.count("scatter"))
+                                self.assertEqual(
+                                    sum(kind == "gather" for kind, _ in events),
+                                    sum(kind == "scatter" for kind, _ in events),
+                                )
+                                # Also covers N1 / mixed single-request dispatch,
+                                # not merely the temporal copies inside its helper.
+                                conv = candidate.gdn_layers[0].kv_cache[0]
+                                self.assertIn(("gather", id(conv)), events)
+                                self.assertIn(("scatter", id(conv)), events)
 
 
 if __name__ == "__main__":

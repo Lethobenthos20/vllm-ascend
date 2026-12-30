@@ -112,6 +112,40 @@ def oracle_outputs(model, f, hnd):
 
 
 class TestCanonicalNoJournal(unittest.TestCase):
+    def test_raw_null_block_matches_native_slot_producer(self):
+        # Native circular_qsa_slot_mapping explicitly reserves physical block
+        # zero for dummy/padding and produces -1 slots for it. Other journal
+        # kinds retain their own slot>=0 contract; this test is raw-only.
+        from vllm.models.qwen4_exp.common.qsa_indexer import circular_qsa_slot_mapping
+
+        chain = [list(range(-1, 7)) for _ in range(2)]
+        for ratio in (4, 128):
+            for null_first in (False, True):
+                with self.subTest(ratio=ratio, null_first=null_first):
+                    roots = [126, 127] if ratio == 4 else [254, 255]
+                    f = frame(chain, roots, ratio, 1000)
+                    initial = initial_layer(f, False)
+                    if null_first:
+                        f.metadata["raw"].block_table[0, 0] = 0
+                    transaction = QSACanonicalTransaction(initial, f.batch, f.state, "validate")
+                    _, _, view = transaction.candidate.stage(f.metadata, f.positions)
+                    raw = view[initial.indexer.raw_key_cache.prefix]
+                    native = circular_qsa_slot_mapping(
+                        raw.block_table, raw.token_to_req, raw.logical_positions, f.storage
+                    )
+                    torch.testing.assert_close(raw.slot_mapping, native, rtol=0, atol=0)
+                    self.assertEqual(bool((raw.slot_mapping[:8] < 0).all()), null_first)
+                    transaction.reference.journals = transaction.reference._make_tree_journals(f.metadata, f.positions)
+                    transaction._capture_raw_rings(view)
+                    owners = torch.arange(2).repeat_interleave(f.storage)
+                    positions = torch.arange(f.storage).repeat(2)
+                    expected_slots = circular_qsa_slot_mapping(raw.block_table, owners, positions, f.storage)
+                    for ring, slots, size in transaction.raw_checks.values():
+                        self.assertEqual(size, f.storage)
+                        torch.testing.assert_close(slots, expected_slots, rtol=0, atol=0)
+                        self.assertEqual(bool(ring.valid[: f.storage].all()), not null_first)
+                        self.assertTrue(bool(ring.valid[f.storage :].all()))
+
     def test_two_rounds_with_rejection_and_compression_boundaries(self):
         chain = [list(range(-1, 7)) for _ in range(2)]
         branch = [[-1, 0, 1, 1, 3, 0, 5, 6], [-1, 0, 1, 2, 1, 4, 5, 6]]

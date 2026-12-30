@@ -629,6 +629,28 @@ requires more target KV and recurrent state storage. Use
 `"tree_spec_config": {}` to match the node count to the draft depth (15).
 Omit the entire `tree_spec_config` key to disable MegaTree.
 
+| Tree option | Type and default | Behavior |
+| --- | --- | --- |
+| `qsa_chain_segments` | `"off"`, `"validate"`, or `"enabled"`; default `"off"` | Experimental eager DFlash QSA chain transactions on explicitly supported target states. |
+
+The chain candidate reuses the existing sparse indexer, compression and GBSA
+for ancestor-chain segments. It copies the small runtime parent matrix to the
+host once per target forward and shares the resulting plan across QSA layers.
+It requires unique physical cache writes within each segment; unsupported
+layouts or mixed ordinary/tree batches retain the general-tree reference.
+The default leaves the existing execution path unchanged.
+
+Use `"qsa_chain_segments":"validate"` only in a bounded correctness window.
+It runs the general-tree reference and candidate on the same layer inputs,
+compares every node's cache snapshot bitwise, and compares attention/gate
+outputs with `atol=0.01, rtol=0.01`. Validation records and the first mismatch
+are emitted as `QSA_CHAIN_VALIDATION` log records; a mismatch fails the request.
+Unsupported batches are recorded as fallbacks, not successful validation.
+This mode performs extra computation, snapshots and synchronization and must
+not be used for performance measurements. `"enabled"` selects the candidate
+without the double computation; it still contains conservative safety guards
+and requires independent device correctness and performance evidence.
+
 For experimental target-tree GDN preprocessing, set
 `tree_spec_config.gdn_fused_preprocessing` (boolean, default `false`) to `true`.
 It retains Q/K normalization, sigmoid beta and decay-gate intermediates in FP32

@@ -42,6 +42,9 @@ class Qwen4TreeState(AscendTreeState):
         self.gdn_batched_apc = bool(tree_config and tree_config.gdn_batched_apc_linearization)
         self.gdn_apc_group_key = None
         self.gdn_apc_groups = []
+        self.qsa_chain_mode = tree_config.qsa_chain_segments if tree_config else "off"
+        self.qsa_chain_plan = None
+        self.qsa_chain_results = []
 
     def record(self, batch, prefill, num_reqs, capture, slots):
         if capture:
@@ -63,6 +66,22 @@ class Qwen4TreeState(AscendTreeState):
         self.batch = batch
         self.positions = batch.positions
         self.counts_host = tuple(int(x) for x in counts[: batch.num_reqs])
+        # Exactly one bounded parents transfer per forward, shared by every
+        # QSA layer. Never cache a plan across a new record() on the same tensor.
+        self.qsa_chain_plan = None
+        self.qsa_chain_results = []
+        if (
+            self.mode == "dflash"
+            and self.qsa_chain_mode != "off"
+            and batch.num_draft_tokens
+            and all(count >= 0 for count in self.counts_host)
+        ):
+            from .tree_qsa_chain import QSAChainPlan
+
+            parents_host = parents[: batch.num_reqs].detach().cpu().tolist()
+            self.qsa_chain_plan = QSAChainPlan.from_host(
+                parents_host, np.diff(batch.query_start_loc_np[: batch.num_reqs + 1])
+            )
         self.prepare_step(batch, counts, slots if batch.num_draft_tokens else None)
         for layer in self.qsa_layers:
             layer.prepare_tree_step(batch)

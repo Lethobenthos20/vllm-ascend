@@ -12,6 +12,12 @@ import numpy as np
 import torch
 
 from tests.ut.models.test_qwen4_tree_qsa import _MODULE, MainMetadata, indexer_metadata
+from vllm_ascend.models.qwen4_exp.tree_qsa_chain import (
+    QSAChainPlan,
+    QSAChainSegmentStep,
+    QSAChainTransaction,
+    UnsupportedChainTransaction,
+)
 
 
 class ToySparseQSA:
@@ -287,6 +293,123 @@ class TestGeneralTreeQSA(unittest.TestCase):
         raw = journals[1].rows
         torch.testing.assert_close(raw.blocks * raw.block_size + raw.rows, torch.tensor([14, 15]))
         self.assertEqual(raw.parent.shape[0], 2)
+
+
+class TestChainSegmentQSA(unittest.TestCase):
+    def test_real_transaction_matches_independent_sparse_paths_and_partial_commits(self):
+        for hnd in (False, True):
+            for forced_fallback in (False, True):
+                with self.subTest(hnd=hnd, forced_fallback=forced_fallback):
+                    self.check_transaction(hnd, forced_fallback)
+
+    def check_transaction(self, hnd, forced_fallback):
+        parents = [[-1, 0, 1, 1, 3, 0, 5, 6], [-1, 0, 1, 2, 1, 4, 5, 6]]
+        widths, roots = [8, 6], [126, 127]
+        starts = np.array([0, 8, 14])
+        table = torch.tensor([[1, 2], [3, 4]])
+        shape = (5, 2, 128, 2) if hnd else (5, 128, 2, 2)
+        caches = [
+            torch.zeros(shape),
+            torch.zeros(shape),
+            torch.zeros((3, 16, 1, 1)),
+            torch.zeros((3, 16, 1, 3), dtype=torch.long),
+            torch.zeros((5, 32, 1, 1)),
+        ]
+        initial = ToySparseQSA(caches, hnd)
+        for req, root in enumerate(roots):
+            for pos in range(root):
+                value = req * 100 + pos / 8
+                for cache in initial.kv_cache:
+                    initial.main_row(cache, int(table[req, pos // 128]), pos % 128).fill_(value)
+                initial.indexer.raw_key_cache.key_cache[req + 1, pos % 16, 0, 0] = value
+                initial.indexer.raw_key_cache.rope_position_cache[req + 1, pos % 16, 0] = torch.tensor(
+                    [pos, pos + 3, pos + 7]
+                )
+            for group in range(root // 4):
+                initial.indexer.compressed_key_cache.kv_cache[int(table[req, group // 32]), group % 32, 0, 0] = (
+                    req * 100 + (group * 4 + 1.5) / 8
+                )
+        depths = [[0] * 8 for _ in roots]
+        for req in range(2):
+            for node in range(1, 8):
+                depths[req][node] = depths[req][parents[req][node]] + 1
+        logical = [roots[req] + depths[req][node] for req in range(2) for node in range(widths[req])]
+        positions = torch.tensor([logical, [pos + 3 for pos in logical], [pos + 7 for pos in logical]])
+        hidden = torch.tensor([req * 50 + node + 0.125 for req in range(2) for node in range(widths[req])])[:, None]
+        batch = SimpleNamespace(
+            num_reqs=2, query_start_loc_np=starts, spec_tree_parents=torch.tensor(parents, dtype=torch.int32)
+        )
+        state = SimpleNamespace(
+            mode="dflash",
+            counts_host=(7, 5),
+            max_depth=7,
+            qsa_chain_plan=QSAChainPlan.from_host(parents, widths),
+            qsa_chain_results=[],
+        )
+        metadata = {
+            "main": MainMetadata(14, 8, table, torch.arange(14)),
+            "raw": indexer_metadata([[1], [2]], starts.tolist(), storage=16),
+            "compressed": indexer_metadata(table.tolist(), starts.tolist(), storage=32),
+        }
+        layer = ToySparseQSA(initial.caches(), hnd)
+        step = QSAChainTransaction(layer, batch, state, "validate")
+        output = torch.empty((17, 1))
+        capture_guard = (
+            patch.object(torch.npu, "is_current_stream_capturing", return_value=False)
+            if hasattr(torch, "npu")
+            else patch.dict({}, {})
+        )
+        writer_guard = (
+            patch.object(
+                QSAChainSegmentStep, "_writer_maps", side_effect=UnsupportedChainTransaction("forced alias rejection")
+            )
+            if forced_fallback
+            else patch.dict({}, {})
+        )
+        with capture_guard, writer_guard:
+            step.run(metadata, hidden, positions, output, {})
+        self.assertEqual(state.qsa_chain_results[-1]["status"], "fallback" if forced_fallback else "passed")
+        if not forced_fallback:
+            self.assertLess(step.selected.calls, max(widths))
+
+        def path_to(req, tip):
+            path = []
+            while tip >= 0:
+                path.append(tip)
+                tip = parents[req][tip]
+            return list(reversed(path))
+
+        def execute(model, req, path):
+            result = torch.empty((1, 1))
+            for node in path:
+                row = starts[req] + node
+                model._run_qsa(
+                    hidden[row : row + 1],
+                    positions[:, row : row + 1],
+                    result,
+                    oracle_metadata(table, req, logical[row]),
+                )
+            return result
+
+        expected_output = torch.zeros_like(output)
+        for req, width in enumerate(widths):
+            for node in range(width):
+                oracle = ToySparseQSA(initial.caches(), hnd)
+                expected_output[starts[req] + node] = execute(oracle, req, path_to(req, node))[0]
+        torch.testing.assert_close(output, expected_output, rtol=0, atol=0)
+        for choices in ((-1, -1), (0, 1), (2, 3), (7, 5)):
+            oracle = ToySparseQSA(initial.caches(), hnd)
+            accepted = torch.zeros((2, 8), dtype=torch.long)
+            counts = torch.zeros(2, dtype=torch.long)
+            for req, tip in enumerate(choices):
+                path = path_to(req, tip)
+                counts[req] = len(path)
+                if path:
+                    accepted[req, : len(path)] = torch.tensor(path)
+                    execute(oracle, req, path)
+            step.commit(accepted, counts)
+            for actual, expected in zip(layer.caches(), oracle.caches()):
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

@@ -2554,7 +2554,14 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
 
         config = get_tree_spec_config(self.vllm_config)
         step_cls = QSAGeneralTreeStep if getattr(tree, "mode", None) == "dflash" else QSATerminalForkStep
-        step = step_cls(self, batch, tree, use_strided_row_copy=config is not None and config.qsa_strided_row_copy)
+        use_strided_row_copy = config is not None and config.qsa_strided_row_copy
+        step: Any = step_cls(self, batch, tree, use_strided_row_copy=use_strided_row_copy)
+        if getattr(tree, "mode", None) == "dflash" and getattr(tree, "qsa_chain_mode", "off") != "off":
+            from .tree_qsa_chain import QSAChainTransaction
+
+            step = QSAChainTransaction(
+                self, batch, tree, tree.qsa_chain_mode, use_strided_row_copy=use_strided_row_copy
+            )
         if not step.requests:
             return
         parallel = self.vllm_config.parallel_config

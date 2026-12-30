@@ -57,6 +57,7 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     # The method-specific QSA backend is checked before constructing this state.
     supports_dflash_tree = True
     supports_dflash_tree_prefix_caching = True
+    supports_qsa_chain_segments = True
     supports_fused_tree_gdn = True
     supports_fused_tree_ple = True
     supports_strided_tree_qsa_rows = True

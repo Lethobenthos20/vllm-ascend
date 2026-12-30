@@ -154,7 +154,11 @@ class QSATerminalForkStep:
         flat_rows = []
         lengths = []
         for request in requests:
-            local = nodes if nodes is not None else range(self.starts[request + 1] - self.starts[request])
+            local = (
+                nodes[request]
+                if isinstance(nodes, dict)
+                else (nodes if nodes is not None else range(self.starts[request + 1] - self.starts[request]))
+            )
             local = list(local)
             flat_rows.extend(self.starts[request] + node for node in local)
             lengths.append(len(local))

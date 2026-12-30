@@ -19,6 +19,16 @@ SPEC.loader.exec_module(MODULE)
 
 
 class DFlashTreeConfigTest(unittest.TestCase):
+    def test_chain_mode_is_typed_default_off_and_requires_target_capability(self):
+        self.assertEqual(MODULE.TreeSpecConfig().qsa_chain_segments, "off")
+        with self.assertRaises(ValueError):
+            MODULE.TreeSpecConfig(qsa_chain_segments="unknown")
+        for mode in ("validate", "enabled"):
+            flags = {"supports_dflash_tree": True}
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "chain segments"):
+                self.validate(self.runtime(), flags, qsa_chain_segments=mode)
+            self.validate(self.runtime(), {**flags, "supports_qsa_chain_segments": True}, qsa_chain_segments=mode)
+
     def runtime(self, *, prefix=False, eager=True, draft_eager=None, dtype=torch.bfloat16, legacy=False):
         return SimpleNamespace(
             speculative_config=SimpleNamespace(

@@ -86,8 +86,10 @@ def can_copy_strided_pages(cache: torch.Tensor, indices: torch.Tensor) -> bool:
         span += (size - 1) * stride
     if cache.stride(0) < span or cache.untyped_storage().data_ptr() == indices.untyped_storage().data_ptr():
         return False
-    props = torch.npu.get_device_properties(cache.device)
-    return int(getattr(props, "vector_core_num", 0)) > 0
+    # Match the canonical Triton property API used by rms_norm.py. Some
+    # torch_npu property objects do not expose vector_core_num at all.
+    props = triton.runtime.driver.active.utils.get_device_properties(cache.device)
+    return int(props.get("num_vectorcore", 0)) > 0
 
 
 def _launch_copy(cache, indices, scratch, *, gather):
@@ -104,8 +106,8 @@ def _launch_copy(cache, indices, scratch, *, gather):
     if not indices.numel():
         return
     # Query the actual selected device, never assume an A2/A3/A5 core count.
-    props = torch.npu.get_device_properties(cache.device)
-    vector_cores = int(getattr(props, "vector_core_num", 0))
+    props = triton.runtime.driver.active.utils.get_device_properties(cache.device)
+    vector_cores = int(props.get("num_vectorcore", 0))
     if vector_cores <= 0:
         raise ValueError("Selected device does not report its vector core count")
     inner = tuple(cache.shape[1:])

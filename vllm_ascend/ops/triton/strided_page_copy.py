@@ -98,13 +98,15 @@ def _launch_copy(cache, indices, scratch, *, gather):
     expected_shape = (indices.numel(), *cache.shape[1:])
     if scratch.shape != expected_shape or scratch.dtype != cache.dtype or scratch.device != cache.device:
         raise ValueError("Scratch must have the exact selected-page shape, dtype, and device")
+    # Empty tensors may share the null storage pointer without overlapping
+    # any elements. Metadata is still checked, but there is no copy or write.
+    if not indices.numel():
+        return
     if not scratch.is_contiguous() or scratch.untyped_storage().data_ptr() in (
         cache.untyped_storage().data_ptr(),
         indices.untyped_storage().data_ptr(),
     ):
         raise ValueError("Scratch must be contiguous and must not alias cache or index storage")
-    if not indices.numel():
-        return
     # Query the actual selected device, never assume an A2/A3/A5 core count.
     props = triton.runtime.driver.active.utils.get_device_properties(cache.device)
     vector_cores = int(props.get("num_vectorcore", 0))

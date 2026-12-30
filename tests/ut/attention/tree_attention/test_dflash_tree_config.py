@@ -19,6 +19,19 @@ SPEC.loader.exec_module(MODULE)
 
 
 class DFlashTreeConfigTest(unittest.TestCase):
+    def test_batched_apc_accepts_explicit_dflash_state_and_rejects_skip_combination(self):
+        self.assertFalse(MODULE.TreeSpecConfig().gdn_batched_apc_linearization)
+        self.validate(
+            self.runtime(prefix=True),
+            {"supports_dflash_tree": True, "supports_dflash_tree_prefix_caching": True},
+            gdn_batched_apc_linearization=True,
+        )
+        for mode in ("validate", "enabled"):
+            with self.assertRaisesRegex(ValueError, "separately"):
+                MODULE.TreeSpecConfig(gdn_batched_apc_linearization=True, gdn_apc_canonical_skip=mode).validate_runtime(
+                    self.runtime(prefix=True)
+                )
+
     def test_score_temperature_is_positive_finite_and_greedy_only(self):
         self.assertEqual(MODULE.TreeSpecConfig().score_temperature, 1.0)
         for value in (0, -1, float("inf"), float("nan"), True):

@@ -65,8 +65,8 @@ class TreeSpecConfig:
             is_mtp or spec is None or spec.method != "dflash" or not vllm_config.cache_config.enable_prefix_caching
         ):
             raise ValueError("Canonical GDN APC skip requires DFlash with prefix caching")
-        if self.gdn_batched_apc_linearization and not is_mtp:
-            raise ValueError("Batched GDN APC linearization currently requires MTP tree verification")
+        if self.gdn_batched_apc_linearization and self.gdn_apc_canonical_skip != "off":
+            raise ValueError("Batched GDN APC and identity-prefix skip must be tested separately")
         capability_dflash = False
         if is_mtp:
             self._validate_mtp_runtime(vllm_config)
@@ -79,6 +79,8 @@ class TreeSpecConfig:
             raise ValueError("Tree speculation requires a DFlash2 or supported MTP draft model")
         if not is_mtp:
             capability_dflash = self._validate_dflash_runtime(vllm_config)
+        if self.gdn_batched_apc_linearization and not is_mtp and not capability_dflash:
+            raise ValueError("Batched GDN APC requires explicit DFlash target-state support")
         if self.qsa_strided_row_copy:
             self._validate_qsa_row_copy_runtime(vllm_config)
         if self.qsa_chain_segments != "off":

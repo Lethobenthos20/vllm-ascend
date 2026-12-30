@@ -180,7 +180,13 @@ def prepare_scheduler_request(request, config, cache_config, *, producer, consum
             or transfer.endpoint != request.num_prompt_tokens - 1
             or transfer.manifest_key.split("/", 1)[0] != config.namespace
         ):
-            raise ValueError("DFlash aux descriptor does not match source request, prompt, schema or namespace")
+            raise ValueError(
+                "DFlash aux descriptor does not match source request, prompt, schema or namespace: "
+                f"source_matches={transfer.source_request_id == params.get('remote_request_id')}, "
+                f"schema_matches={transfer.schema == schema}, "
+                f"transfer_endpoint={transfer.endpoint}, request_endpoint={request.num_prompt_tokens - 1}, "
+                f"namespace_matches={transfer.manifest_key.split('/', 1)[0] == config.namespace}"
+            )
         old = transfer_from_worker_request(request, role="consumer")
         if old is None:
             _bind_worker_extra(request, "consumer", transfer)

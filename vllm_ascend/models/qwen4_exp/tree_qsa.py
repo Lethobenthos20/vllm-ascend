@@ -16,10 +16,19 @@ import torch
 class PageRowJournal:
     """Save one mutable row per request, not complete prefix cache pages."""
 
-    def __init__(self, cache: torch.Tensor, slots: torch.Tensor, *, row_axis: int = 1):
+    def __init__(
+        self, cache: torch.Tensor, slots: torch.Tensor, *, row_axis: int = 1, use_strided_row_copy: bool = False
+    ):
         if row_axis not in (1, 2) or cache.ndim <= row_axis:
             raise ValueError("QSA journal requires a paged cache with row axis 1 or 2")
         self.cache = cache
+        if type(use_strided_row_copy) is not bool:
+            raise ValueError("use_strided_row_copy must be bool")
+        self.use_strided_row_copy = use_strided_row_copy
+        # The reference freezes blocks/rows below. Do not retain a mutable
+        # caller slot mapping as the candidate's later journal addresses.
+        self.row_copy_slots = slots.clone() if use_strided_row_copy else None
+        self.last_row_copy_dispatch: Any = None
         self.row_axis = row_axis
         self.block_size = cache.shape[row_axis]
         self.valid = slots >= 0
@@ -34,11 +43,28 @@ class PageRowJournal:
         self.leaves: list[torch.Tensor] = []
 
     def read(self) -> torch.Tensor:
+        if self.use_strided_row_copy:
+            from vllm_ascend.ops.triton.qwen4_exp.qsa_row_copy import try_gather_qsa_rows
+
+            assert self.row_copy_slots is not None
+            self.last_row_copy_dispatch = try_gather_qsa_rows(self.cache, self.row_copy_slots, row_axis=self.row_axis)
+            if self.last_row_copy_dispatch.supported:
+                assert self.last_row_copy_dispatch.value is not None
+                return self.last_row_copy_dispatch.value
         if self.row_axis == 1:
             return self.cache[self.blocks, self.rows]
         return self.cache[self.blocks, :, self.rows]
 
     def write(self, values: torch.Tensor) -> None:
+        if self.use_strided_row_copy:
+            from vllm_ascend.ops.triton.qwen4_exp.qsa_row_copy import try_scatter_qsa_rows_
+
+            assert self.row_copy_slots is not None
+            self.last_row_copy_dispatch = try_scatter_qsa_rows_(
+                self.cache, self.row_copy_slots, values, row_axis=self.row_axis
+            )
+            if self.last_row_copy_dispatch.supported:
+                return
         blocks = self.blocks.index_select(0, self.valid_indices)
         rows = self.rows.index_select(0, self.valid_indices)
         values = values.index_select(0, self.valid_indices)

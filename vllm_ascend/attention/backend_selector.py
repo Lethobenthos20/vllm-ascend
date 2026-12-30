@@ -195,7 +195,7 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool
 
 # TODO(vllm-project/vllm#71940): [PATCH] Adopt check_spec_tree_support for FA3 and GDN. Keep the custom mask check.
 def _resolve_tree_fa3_backend(backend: str, selector) -> str:
-    """Require the mask-aware FA3 pair for both MegaTree decoder loaders."""
+    """Select the FA3 loader pair; its target factories require custom masks."""
     # Model configuration imports platforms during initialization.
     from vllm.config import get_current_vllm_config_or_none
     from vllm.v1.attention.backend import AttentionType
@@ -203,9 +203,8 @@ def _resolve_tree_fa3_backend(backend: str, selector) -> str:
     config = get_current_vllm_config_or_none()
     if config is None or not tree_spec_enabled(config) or selector.attn_type != AttentionType.DECODER:
         return backend
-    mask_error = "MegaTree requires a callable flash_attn_npu_3.custom_mask.fa3_custom_mask"
     if util.find_spec("flash_attn_npu_3") is None:
-        raise ValueError(mask_error)
+        raise ValueError("MegaTree requires flash_attn_npu_3 for dense decoder attention")
     dense_backends = (
         "vllm_ascend.attention.attention_v1.AscendAttentionBackend",
         "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend",
@@ -218,12 +217,9 @@ def _resolve_tree_fa3_backend(backend: str, selector) -> str:
         or not _validate_fa3_global_constraints(config, allow_local_draft=False)
     ):
         raise ValueError(f"MegaTree requires a compatible dense FA3 decoder, got {backend} with {selector}")
-    try:
-        from flash_attn_npu_3.custom_mask import fa3_custom_mask
-    except ImportError as exc:
-        raise ValueError(mask_error) from exc
-    if not callable(fa3_custom_mask):
-        raise ValueError(mask_error)
+    # The selector cache can be shared by target and draft loaders. Validate
+    # custom masks in the role-aware backend factories, which run after a cache
+    # hit too: the DFlash draft uses stock FA3 and never consumes a tree mask.
     return "vllm_ascend.attention.tree_attention.fa3_tree.AscendTreeDraftFA3AttentionBackend"
 
 

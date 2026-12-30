@@ -57,6 +57,17 @@ def _is_draft_loader() -> bool:
     return backends.model_tag == "dflash_head"
 
 
+def _require_tree_custom_mask() -> None:
+    """Keep target verification fail-fast without requiring masks for drafts."""
+    mask_error = "MegaTree requires a callable flash_attn_npu_3.custom_mask.fa3_custom_mask"
+    try:
+        from flash_attn_npu_3.custom_mask import fa3_custom_mask
+    except ImportError as exc:
+        raise ValueError(mask_error) from exc
+    if not callable(fa3_custom_mask):
+        raise ValueError(mask_error)
+
+
 class AscendTreeDraftFA3AttentionBackend(AscendFlashAttentionBackend):
     """The stock FA3 backend serving the DFlash2 draft and the tree target.
 
@@ -67,15 +78,17 @@ class AscendTreeDraftFA3AttentionBackend(AscendFlashAttentionBackend):
 
     @staticmethod
     def get_impl_cls() -> type[AscendFlashAttentionImpl]:
-        return AscendFlashAttentionImpl if _is_draft_loader() else AscendTreeVerifyFA3AttentionImpl
+        if _is_draft_loader():
+            return AscendFlashAttentionImpl
+        _require_tree_custom_mask()
+        return AscendTreeVerifyFA3AttentionImpl
 
     @staticmethod
     def get_builder_cls() -> type[AscendFlashAttentionMetadataBuilder]:
-        return (
-            AscendTreeDraftFA3AttentionMetadataBuilder
-            if _is_draft_loader()
-            else AscendTreeVerifyFA3AttentionMetadataBuilder
-        )
+        if _is_draft_loader():
+            return AscendTreeDraftFA3AttentionMetadataBuilder
+        _require_tree_custom_mask()
+        return AscendTreeVerifyFA3AttentionMetadataBuilder
 
 
 class AscendTreeDraftFA3AttentionMetadataBuilder(AscendFlashAttentionMetadataBuilder):

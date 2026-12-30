@@ -71,6 +71,13 @@ class TestMTPPrefixCapability(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "eager target and draft"):
             self.validate(self.runtime(eager=False), {"supports_mtp_tree_prefix_caching": True})
 
+    def test_batched_gdn_apc_is_opt_in_and_rejects_other_draft_methods(self):
+        config = self.config_class()
+        self.assertFalse(config.gdn_batched_apc_linearization)
+        config.gdn_batched_apc_linearization = True
+        with self.assertRaisesRegex(ValueError, "Batched GDN APC linearization currently requires MTP"):
+            config.validate_runtime(self.runtime(method="dflash", prefix=False))
+
 
 if __name__ == "__main__":
     unittest.main()

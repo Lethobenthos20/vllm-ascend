@@ -40,6 +40,32 @@ def linearize_gdn_tree_state(conv_page, temporal, pages, path, width):
     temporal.index_copy_(0, pages[:count].long(), recurrent)
 
 
+def linearize_gdn_tree_batch(conv, temporal, pages, path, width, dim_first):
+    """Linearize equal-width requests, gathering all sources before writes.
+
+    Active speculative pages must be privately writable, as required by the
+    parallel tree recurrent kernel itself. The caller bounds the group size
+    because the recurrent gather is a complete copy of the selected states.
+    No device values are read back to the host.
+    """
+    if pages.ndim != 2 or path.shape != pages.shape or pages.shape[1] == 0:
+        raise ValueError("GDN batch requires matching nonempty [requests, nodes] tables")
+    if pages.shape[0] == 0:
+        return
+    roots = pages[:, 0].long()
+    cached = conv.index_select(0, roots)
+    canonical = cached.transpose(1, 2) if dim_first else cached
+    count = pages.shape[1]
+    nodes = path.long().clamp(0, count - 1)
+    columns = width - 2 + nodes
+    activations = canonical.gather(1, columns.unsqueeze(-1).expand(-1, -1, canonical.shape[-1]))
+    selected = pages.gather(1, nodes).reshape(-1).long()
+    recurrent = temporal.index_select(0, selected)
+    canonical[:, width - 2 : width - 2 + count].copy_(activations)
+    conv.index_copy_(0, roots, cached)
+    temporal.index_copy_(0, pages.reshape(-1).long(), recurrent)
+
+
 def gather_tree_accepted(accepted_by_request, idx_mapping, counts_host):
     """Map persistent request slots to batch order, then stable spec order.
 

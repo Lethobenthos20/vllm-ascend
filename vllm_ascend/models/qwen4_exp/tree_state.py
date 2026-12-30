@@ -25,6 +25,12 @@ class Qwen4TreeState(AscendTreeState):
         self.gdn_metadata = {}
         self.accepted_before = None
         self.spec_accepted_before = None
+        from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
+
+        tree_config = get_tree_spec_config(config)
+        self.gdn_batched_apc = bool(tree_config and tree_config.gdn_batched_apc_linearization)
+        self.gdn_apc_group_key = None
+        self.gdn_apc_groups = []
 
     def record(self, batch, prefill, num_reqs, capture, slots):
         if capture:
@@ -58,11 +64,35 @@ class Qwen4TreeState(AscendTreeState):
     def _linearize_gdn_state(self, batch, path):
         from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
-        from .tree_apc import linearize_gdn_tree_state
+        from .tree_apc import linearize_gdn_tree_batch, linearize_gdn_tree_state
+
+        batched = self.gdn_batched_apc and len(self.counts_host) > 1 and all(c > 0 for c in self.counts_host)
+        if batched and self.gdn_apc_group_key != self.counts_host:
+            grouped = {}
+            for row, count in enumerate(self.counts_host):
+                grouped.setdefault(count, []).append(row)
+            self.gdn_apc_groups = [
+                (count, torch.tensor(rows, device=path.device, dtype=torch.long)) for count, rows in grouped.items()
+            ]
+            self.gdn_apc_group_key = self.counts_host
 
         for layer in self.gdn_layers:
             metadata = self.gdn_metadata.get(layer.prefix)
             if metadata is None or metadata.spec_state_indices_tensor is None:
+                continue
+            if batched:
+                conv, temporal = layer.kv_cache
+                state_elements = int(np.prod(temporal.shape[1:]))
+                for count, rows in self.gdn_apc_groups:
+                    # Bound the largest recurrent source copy to 32 MiB (or one
+                    # request if that request alone exceeds the scratch budget).
+                    row_bytes = (count + 1) * state_elements * temporal.element_size()
+                    group_size = max(1, min(8, (32 * 1024 * 1024) // row_bytes))
+                    for start in range(0, rows.numel(), group_size):
+                        group = rows[start : start + group_size]
+                        pages = metadata.spec_state_indices_tensor.index_select(0, group)[:, : count + 1]
+                        paths = path.index_select(0, group)[:, : count + 1]
+                        linearize_gdn_tree_batch(conv, temporal, pages, paths, self.width, is_conv_state_dim_first())
                 continue
             spec_row = 0
             for row, count in enumerate(self.counts_host):

@@ -75,6 +75,8 @@ def tree_fa3_loader_contract(monkeypatch):
         "AscendFlashAttentionMetadataBuilder",
     ):
         setattr(parent, name, type(name, (), {}))
+    parent.AscendFlashAttentionMetadataBuilder.requires_block_table_width = False
+    parent.AscendFlashAttentionMetadataBuilder.__init__ = lambda *args, **kwargs: None
     path = Path(backend_selector.__file__).parent / "tree_attention" / "fa3_tree.py"
     spec = importlib.util.spec_from_file_location("_tree_fa3_loader_contract", path)
     module = importlib.util.module_from_spec(spec)
@@ -86,8 +88,10 @@ def tree_fa3_loader_contract(monkeypatch):
     monkeypatch.setitem(sys.modules, "flash_attn_npu_3", optional)
     monkeypatch.setitem(sys.modules, "flash_attn_npu_3.custom_mask", None)
     config = SimpleNamespace(
-        speculative_config=SimpleNamespace(enable_adaptive_verification=False),
+        speculative_config=SimpleNamespace(enable_adaptive_verification=False, enforce_eager=True),
         parallel_config=SimpleNamespace(pipeline_parallel_size=1, decode_context_parallel_size=1),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+        additional_config={"tree_spec_config": {"budget": 7}},
         quant_config=None,
     )
     monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
@@ -108,11 +112,11 @@ def tree_fa3_loader_contract(monkeypatch):
     )
 
 
-def test_tree_fa3_cached_backend_rechecks_real_loader_role(monkeypatch, tree_fa3_loader_contract):
+@pytest.mark.parametrize("order", [("dflash_head", "backbone"), ("backbone", "dflash_head")])
+def test_tree_fa3_backend_roles_survive_delayed_builder_creation(monkeypatch, tree_fa3_loader_contract, order):
     from vllm.v1.attention import selector as selector_module
 
     setup = tree_fa3_loader_contract
-    pair = setup.module.AscendTreeDraftFA3AttentionBackend
     monkeypatch.setattr(
         "vllm.platforms.current_platform",
         SimpleNamespace(
@@ -121,27 +125,40 @@ def test_tree_fa3_cached_backend_rechecks_real_loader_role(monkeypatch, tree_fa3
             )
         ),
     )
-    monkeypatch.setattr(selector_module, "resolve_obj_by_qualname", lambda _: pair)
+    monkeypatch.setattr(
+        selector_module, "resolve_obj_by_qualname", lambda path: getattr(setup.module, path.rsplit(".", 1)[1])
+    )
     select = selector_module._cached_get_attn_backend
     select.cache_clear()
     try:
-        monkeypatch.setattr(setup.backends, "model_tag", "dflash_head")
-        resolved = select(None, setup.selector, num_heads=16)
-        assert resolved.get_impl_cls() is setup.parent.AscendFlashAttentionImpl
-        assert resolved.get_builder_cls() is setup.module.AscendTreeDraftFA3AttentionMetadataBuilder
+        selected = {}
+        for tag in order:
+            monkeypatch.setattr(setup.backends, "model_tag", tag)
+            selected[tag] = select(None, setup.selector, num_heads=16)
+        draft = selected["dflash_head"]
+        target = selected["backbone"]
+        assert draft is setup.module.AscendTreeDraftFA3AttentionBackend
+        assert target is setup.module.AscendTreeVerifyFA3AttentionBackend
+        assert draft is not target
 
+        # initialize_kv_cache builds groups after the draft loader scope exits.
         monkeypatch.setattr(setup.backends, "model_tag", "backbone")
-        assert select(None, setup.selector, num_heads=16) is resolved
-        assert select.cache_info().hits >= 1
-        for factory in (resolved.get_impl_cls, resolved.get_builder_cls):
+        group = AttentionGroup(draft, ["draft.0"], SimpleNamespace(block_size=128), 0)
+        group.create_metadata_builders(setup.config, torch.device("cpu"))
+        assert type(group.metadata_builders[0]) is setup.module.AscendTreeDraftFA3AttentionMetadataBuilder
+        assert not group.metadata_builders[0].use_graph_buffers
+        assert draft.get_impl_cls() is setup.parent.AscendFlashAttentionImpl
+        for factory in (target.get_impl_cls, target.get_builder_cls):
             with pytest.raises(ValueError, match="callable.*fa3_custom_mask"):
                 factory()
 
         mask = ModuleType("flash_attn_npu_3.custom_mask")
         mask.fa3_custom_mask = lambda _: nullcontext()
         monkeypatch.setitem(sys.modules, mask.__name__, mask)
-        assert resolved.get_impl_cls() is setup.module.AscendTreeVerifyFA3AttentionImpl
-        assert resolved.get_builder_cls() is setup.module.AscendTreeVerifyFA3AttentionMetadataBuilder
+        monkeypatch.setattr(setup.backends, "model_tag", "dflash_head")
+        assert target.get_impl_cls() is setup.module.AscendTreeVerifyFA3AttentionImpl
+        assert target.get_builder_cls() is setup.module.AscendTreeVerifyFA3AttentionMetadataBuilder
+        assert draft.get_builder_cls() is setup.module.AscendTreeDraftFA3AttentionMetadataBuilder
     finally:
         select.cache_clear()
 
@@ -152,7 +169,7 @@ def test_tree_fa3_target_rejects_noncallable_mask(monkeypatch, tree_fa3_loader_c
     mask = ModuleType("flash_attn_npu_3.custom_mask")
     mask.fa3_custom_mask = None
     monkeypatch.setitem(sys.modules, mask.__name__, mask)
-    pair = setup.module.AscendTreeDraftFA3AttentionBackend
+    pair = setup.module.AscendTreeVerifyFA3AttentionBackend
     for factory in (pair.get_impl_cls, pair.get_builder_cls):
         with pytest.raises(ValueError, match="callable.*fa3_custom_mask"):
             factory()

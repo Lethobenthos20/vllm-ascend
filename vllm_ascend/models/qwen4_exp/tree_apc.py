@@ -127,3 +127,41 @@ def gather_tree_accepted(accepted_by_request, idx_mapping, counts_host):
     batch = accepted_by_request.index_select(0, idx_mapping[:count].long())
     rows = torch.tensor([row for row, c in enumerate(counts_host) if c >= 0], device=batch.device, dtype=torch.long)
     return batch, batch.index_select(0, rows)
+
+
+def validate_gdn_canonical_skip(conv, temporal, pages, path, width, dim_first, accepted):
+    """Compare logical APC-visible state against the real reorder on clones.
+
+    Native APC shifts conv by max(num_sampled, 1)-1 and picks that temporal
+    page. Its copied future conv padding is not a logical input: the next
+    tree convolution overwrites node activations and reads only ancestor
+    paths. Compare every accepted temporal page and the committed conv window,
+    without treating discarded future padding as part of the equality oracle.
+    """
+    index = pages[:1].long()
+    cached = conv.index_select(0, index)
+    before = cached[0].transpose(0, 1) if dim_first else cached[0]
+    reference = before.clone()
+    states = temporal.index_select(0, pages.long())
+    expected = states.clone()
+    linearize_gdn_tree_state(reference, expected, torch.arange(pages.numel(), device=pages.device), path, width)
+    observed = max(accepted, 1)
+    offset = observed - 1
+    from .tree_qsa_chain import _first_difference
+
+    difference = _first_difference(
+        before[offset : offset + width - 1], reference[offset : offset + width - 1], exact=True
+    )
+    if difference is None:
+        difference = _first_difference(states[:observed], expected[:observed], exact=True)
+    result = {
+        "status": "passed" if difference is None else "mismatch",
+        "phase": "apc_accepted_visible_state",
+        "accepted_count": accepted,
+        "apc_observed_count": observed,
+        "future_padding_equal": "not required",
+        "first_difference": difference,
+    }
+    if difference is not None:
+        raise RuntimeError("Canonical GDN APC visible state mismatch: " + str(result))
+    return result

@@ -40,6 +40,9 @@ class Qwen4TreeState(AscendTreeState):
 
         tree_config = get_tree_spec_config(config)
         self.gdn_batched_apc = bool(tree_config and tree_config.gdn_batched_apc_linearization)
+        self.gdn_apc_canonical_mode = tree_config.gdn_apc_canonical_skip if tree_config else "off"
+        self.gdn_apc_canonical_rows = ()
+        self.gdn_apc_results = []
         self.gdn_apc_group_key = None
         self.gdn_apc_groups = []
         self.qsa_chain_mode = tree_config.qsa_chain_segments if tree_config else "off"
@@ -73,9 +76,15 @@ class Qwen4TreeState(AscendTreeState):
         self.qsa_chain_plan = None
         self.qsa_chain_results = []
         self.qsa_canonical_results = []
+        self.gdn_apc_canonical_rows = ()
+        self.gdn_apc_results = []
         if (
             self.mode == "dflash"
-            and (self.qsa_chain_mode != "off" or self.qsa_canonical_mode != "off")
+            and (
+                self.qsa_chain_mode != "off"
+                or self.qsa_canonical_mode != "off"
+                or getattr(self, "gdn_apc_canonical_mode", "off") != "off"
+            )
             and batch.num_draft_tokens
             and all(count >= 0 for count in self.counts_host)
         ):
@@ -84,6 +93,10 @@ class Qwen4TreeState(AscendTreeState):
             parents_host = parents[: batch.num_reqs].detach().cpu().tolist()
             self.qsa_chain_plan = QSAChainPlan.from_host(
                 parents_host, np.diff(batch.query_start_loc_np[: batch.num_reqs + 1])
+            )
+            self.gdn_apc_canonical_rows = tuple(
+                count > 0 and self.qsa_chain_plan.parents[row] == tuple(range(-1, count))
+                for row, count in enumerate(self.counts_host)
             )
         self.prepare_step(batch, counts, slots if batch.num_draft_tokens else None)
         for layer in self.qsa_layers:
@@ -100,7 +113,7 @@ class Qwen4TreeState(AscendTreeState):
         for layer in self.qsa_layers:
             layer.commit_tree_step(batch, num_sampled)
         if self.prefix_caching:
-            self._linearize_gdn_state(batch, path)
+            self._linearize_gdn_state(batch, path, num_sampled)
         elif self.slot_mappings is None:
             self.history[batch.idx_mapping[: batch.num_reqs]] = self.initial
         else:
@@ -110,11 +123,31 @@ class Qwen4TreeState(AscendTreeState):
             active.idx_mapping = batch.idx_mapping[: batch.num_reqs]
             self.gdn_commit.commit(active, num_sampled[: batch.num_reqs])
 
-    def _linearize_gdn_state(self, batch, path):
+    def _linearize_gdn_state(self, batch, path, num_sampled=None):
         from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
         from .tree_apc import linearize_gdn_tree_batch, linearize_gdn_tree_state
 
+        mode = getattr(self, "gdn_apc_canonical_mode", "off")
+        skip = getattr(self, "gdn_apc_canonical_rows", ()) if self.mode == "dflash" else ()
+        if mode == "off" or not self.prefix_caching:
+            skip = ()
+        # The enabled path relies on the sampler's accepted ancestor-path
+        # contract. Only validation reads counts/path to host, once per commit,
+        # never once per GDN layer.
+        accepted_host = None
+        if mode == "validate" and any(skip):
+            if num_sampled is None:
+                raise ValueError("Canonical GDN APC validation requires accepted counts")
+            accepted_host = num_sampled[: len(self.counts_host)].detach().cpu().tolist()
+            paths_host = path[: len(self.counts_host)].detach().cpu().tolist()
+            for row, eligible in enumerate(skip):
+                if eligible:
+                    accepted = int(accepted_host[row])
+                    if not 0 <= accepted <= self.counts_host[row] + 1:
+                        raise ValueError("Canonical GDN APC accepted count exceeds query width")
+                    if paths_host[row][:accepted] != list(range(accepted)):
+                        raise ValueError("Canonical GDN APC accepted path must be an identity prefix")
         batched = self.gdn_batched_apc and len(self.counts_host) > 1 and all(c > 0 for c in self.counts_host)
         if batched and self.gdn_apc_group_key != self.counts_host:
             grouped = {}
@@ -150,6 +183,27 @@ class Qwen4TreeState(AscendTreeState):
                 current = spec_row
                 spec_row += 1
                 if count == 0:
+                    continue
+                if row < len(skip) and skip[row]:
+                    if mode == "validate":
+                        from .tree_apc import validate_gdn_canonical_skip
+
+                        pages = metadata.spec_state_indices_tensor[current, : count + 1]
+                        result = validate_gdn_canonical_skip(
+                            *layer.kv_cache,
+                            pages,
+                            path[row, : count + 1],
+                            self.width,
+                            is_conv_state_dim_first(),
+                            int(accepted_host[row]),
+                        )
+                        result.update(layer=layer.prefix, request_index=row)
+                        self.gdn_apc_results.append(result)
+                        import json
+
+                        from vllm.logger import logger
+
+                        logger.info("GDN_APC_CANONICAL_VALIDATION %s", json.dumps(result))
                     continue
                 pages = metadata.spec_state_indices_tensor[current, : count + 1]
                 # The convolution is stored wholly in the request's first page.

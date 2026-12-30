@@ -34,6 +34,7 @@ class TreeSpecConfig:
     gdn_norm_epsilon: float = Field(default=1e-6, gt=0, allow_inf_nan=False)
     ple_fused_convolution: bool = Field(default=False, strict=True)
     gdn_batched_apc_linearization: bool = Field(default=False, strict=True)
+    gdn_apc_canonical_skip: Literal["off", "validate", "enabled"] = "off"
     qsa_strided_row_copy: bool = Field(default=False, strict=True)
 
     # TODO(vllm-project/vllm): [PATCH] Remove this copy when vLLM separates tree budget from draft depth.
@@ -57,6 +58,10 @@ class TreeSpecConfig:
         spec = vllm_config.speculative_config
         draft = spec.draft_model_config if spec is not None else None
         is_mtp = spec is not None and spec.method == "mtp"
+        if self.gdn_apc_canonical_skip != "off" and (
+            is_mtp or spec is None or spec.method != "dflash" or not vllm_config.cache_config.enable_prefix_caching
+        ):
+            raise ValueError("Canonical GDN APC skip requires DFlash with prefix caching")
         if self.gdn_batched_apc_linearization and not is_mtp:
             raise ValueError("Batched GDN APC linearization currently requires MTP tree verification")
         capability_dflash = False

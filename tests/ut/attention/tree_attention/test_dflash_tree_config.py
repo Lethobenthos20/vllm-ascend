@@ -19,6 +19,23 @@ SPEC.loader.exec_module(MODULE)
 
 
 class DFlashTreeConfigTest(unittest.TestCase):
+    def test_gdn_apc_skip_is_default_off_and_requires_dflash_apc(self):
+        self.assertEqual(MODULE.TreeSpecConfig().gdn_apc_canonical_skip, "off")
+        with self.assertRaises(ValueError):
+            MODULE.TreeSpecConfig(gdn_apc_canonical_skip="unknown")
+        for mode in ("validate", "enabled"):
+            with self.assertRaisesRegex(ValueError, "prefix caching"):
+                MODULE.TreeSpecConfig(gdn_apc_canonical_skip=mode).validate_runtime(self.runtime())
+            runtime = self.runtime(prefix=True)
+            runtime.speculative_config.method = "mtp"
+            with self.assertRaisesRegex(ValueError, "DFlash"):
+                MODULE.TreeSpecConfig(gdn_apc_canonical_skip=mode).validate_runtime(runtime)
+            self.validate(
+                self.runtime(prefix=True),
+                {"supports_dflash_tree": True, "supports_dflash_tree_prefix_caching": True},
+                gdn_apc_canonical_skip=mode,
+            )
+
     def test_request_groups_are_strict_default_off_and_require_canonical_mode(self):
         self.assertFalse(MODULE.TreeSpecConfig().qsa_canonical_request_groups)
         with self.assertRaises(ValueError):

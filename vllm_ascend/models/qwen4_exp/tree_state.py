@@ -40,6 +40,7 @@ class Qwen4TreeState(AscendTreeState):
 
         tree_config = get_tree_spec_config(config)
         self.gdn_batched_apc = bool(tree_config and tree_config.gdn_batched_apc_linearization)
+        self.gdn_strided_page_copy = bool(tree_config and tree_config.gdn_strided_page_copy)
         self.gdn_apc_canonical_mode = tree_config.gdn_apc_canonical_skip if tree_config else "off"
         self.gdn_apc_canonical_rows = ()
         self.gdn_apc_results = []
@@ -171,7 +172,15 @@ class Qwen4TreeState(AscendTreeState):
                         group = rows[start : start + group_size]
                         pages = metadata.spec_state_indices_tensor.index_select(0, group)[:, : count + 1]
                         paths = path.index_select(0, group)[:, : count + 1]
-                        linearize_gdn_tree_batch(conv, temporal, pages, paths, self.width, is_conv_state_dim_first())
+                        linearize_gdn_tree_batch(
+                            conv,
+                            temporal,
+                            pages,
+                            paths,
+                            self.width,
+                            is_conv_state_dim_first(),
+                            use_strided_page_copy=getattr(self, "gdn_strided_page_copy", False),
+                        )
                 continue
             spec_row = 0
             for row, count in enumerate(self.counts_host):
@@ -209,5 +218,12 @@ class Qwen4TreeState(AscendTreeState):
                 index = pages[:1].long()
                 page = conv.index_select(0, index)
                 canonical = page[0].transpose(0, 1) if is_conv_state_dim_first() else page[0]
-                linearize_gdn_tree_state(canonical, temporal, pages, path[row, : count + 1], self.width)
+                linearize_gdn_tree_state(
+                    canonical,
+                    temporal,
+                    pages,
+                    path[row, : count + 1],
+                    self.width,
+                    use_strided_page_copy=getattr(self, "gdn_strided_page_copy", False),
+                )
                 conv.index_copy_(0, index, page)

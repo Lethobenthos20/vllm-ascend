@@ -36,6 +36,7 @@ class TreeSpecConfig:
     gdn_norm_epsilon: float = Field(default=1e-6, gt=0, allow_inf_nan=False)
     ple_fused_convolution: bool = Field(default=False, strict=True)
     gdn_batched_apc_linearization: bool = Field(default=False, strict=True)
+    gdn_strided_page_copy: bool = Field(default=False, strict=True)
     gdn_apc_canonical_skip: Literal["off", "validate", "enabled"] = "off"
     qsa_strided_row_copy: bool = Field(default=False, strict=True)
 

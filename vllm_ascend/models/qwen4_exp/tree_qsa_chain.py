@@ -126,7 +126,6 @@ class QSAChainSegmentStep(QSAGeneralTreeStep):
                 journal.rows.parent.clone() for _ in range(max(self.widths[request] for request in self.requests))
             ]
         paths = {request: self.plan.paths[request] for request in self.requests}
-        owner_of = {request: owner for owner, request in enumerate(self.requests)}
         indices = torch.tensor(self.requests, dtype=torch.long, device=positions.device)
         try:
             for round_index in range(max(len(value) for value in paths.values())):
@@ -166,17 +165,26 @@ class QSAChainSegmentStep(QSAGeneralTreeStep):
                 before = [journal.rows.read().clone() for journal in self.journals]
                 self._call(rows, local_positions, view, hidden_states, output, kwargs)
                 self.calls += 1
+                nodes = sorted({node for path in selected.values() for node in path})
+                membership = torch.tensor(
+                    [[node in selected.get(request, ()) for node in nodes] for request in self.requests],
+                    dtype=torch.bool,
+                    device=positions.device,
+                )
                 for journal, old, writer in zip(self.journals, before, writers):
                     final = journal.rows.read().clone()
                     shape = (-1,) + (1,) * (final.ndim - 1)
-                    for request, path in selected.items():
-                        owned = journal.owners == owner_of[request]
-                        for node in path:
-                            prefix = owned & (writer >= 0) & (writer <= node)
-                            snapshot = torch.where(prefix.reshape(shape), final, old)
-                            journal.rows.leaves[node] = torch.where(
-                                owned.reshape(shape), snapshot, journal.rows.leaves[node]
-                            )
+                    # All owners update disjoint rows. Update a node's complete
+                    # batch snapshot once, instead of once per request while
+                    # repeatedly traversing the same full journal tensor.
+                    active = membership.index_select(0, journal.owners)
+                    for column, node in enumerate(nodes):
+                        owned = active[:, column]
+                        prefix = owned & (writer >= 0) & (writer <= node)
+                        snapshot = torch.where(prefix.reshape(shape), final, old)
+                        journal.rows.leaves[node] = torch.where(
+                            owned.reshape(shape), snapshot, journal.rows.leaves[node]
+                        )
             self._request_indices = indices
         finally:
             for journal in self.journals:

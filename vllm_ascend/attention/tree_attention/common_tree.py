@@ -31,6 +31,7 @@ class TreeSpecConfig:
     gdn_norm_epsilon: float = Field(default=1e-6, gt=0, allow_inf_nan=False)
     ple_fused_convolution: bool = Field(default=False, strict=True)
     gdn_batched_apc_linearization: bool = Field(default=False, strict=True)
+    qsa_strided_row_copy: bool = Field(default=False, strict=True)
 
     # TODO(vllm-project/vllm): [PATCH] Remove this copy when vLLM separates tree budget from draft depth.
     def target_config(self, config: VllmConfig) -> VllmConfig:
@@ -65,6 +66,8 @@ class TreeSpecConfig:
             raise ValueError("Tree speculation requires a DFlash2 or supported MTP draft model")
         if not is_mtp:
             capability_dflash = self._validate_dflash_runtime(vllm_config)
+        if self.qsa_strided_row_copy:
+            self._validate_qsa_row_copy_runtime(vllm_config)
         if self.gdn_fused_preprocessing or self.ple_fused_convolution:
             self._validate_fused_tree_runtime(vllm_config)
         # ``budget`` is the maximum number of nodes in the verification tree,
@@ -119,6 +122,18 @@ class TreeSpecConfig:
         if not target.enforce_eager or spec.enforce_eager is False:
             raise ValueError("Capability-based DFlash trees currently require eager target and draft execution")
         return True
+
+    def _validate_qsa_row_copy_runtime(self, vllm_config: VllmConfig) -> None:
+        """Require target-owned QSA journals independently of the draft method."""
+        from vllm.model_executor.model_loader import get_model_cls
+
+        model_cls = get_model_cls(vllm_config.model_config)
+        get_state = getattr(model_cls, "get_model_state_cls", None)
+        state_cls = get_state() if get_state is not None else None
+        if not getattr(state_cls, "supports_strided_tree_qsa_rows", False):
+            raise ValueError("Strided tree QSA row copies require explicit target state support")
+        if not vllm_config.model_config.enforce_eager:
+            raise ValueError("Strided tree QSA row copies require eager target execution")
 
     def _validate_fused_tree_runtime(self, vllm_config: VllmConfig) -> None:
         """Fusion support belongs to the target state, independent of proposer."""

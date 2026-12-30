@@ -672,6 +672,7 @@ ordinary chain MTP.
 | `tree_spec_config.gdn_fused_preprocessing` | Boolean; default `false` | Experimental FP32 GDN preprocessing described above |
 | `tree_spec_config.gdn_norm_epsilon` | Float; default `1e-6` | Positive and finite; relevant when GDN preprocessing is enabled |
 | `tree_spec_config.ple_fused_convolution` | Boolean; default `false` | Experimental fused PLE path described below |
+| `tree_spec_config.qsa_strided_row_copy` | Strict boolean; default `false` | Experimental strided gather/scatter for target-owned QSA tree journals; requires explicit target state support and eager execution |
 
 The target must explicitly support MTP tree state, BF16 and eager execution.
 The draft must use fixed-depth greedy proposals and full vocabulary logits.
@@ -798,3 +799,17 @@ APC and eager-execution requirements still apply. Qwen4 provides the capability,
 but standalone MTP-operator evidence does not establish DFlash model accuracy or
 PD auxiliary-tail coverage. Missing auxiliary objects, incomplete spans, private
 slot violations and incomplete device events remain errors.
+
+
+`tree_spec_config.qsa_strided_row_copy=true` selects the existing strided row-copy
+wrappers for QSA main KV, raw key, raw RoPE-position and compressed-indexer
+journals, for both general DFlash2 trees and terminal MTP trees. It is independent
+of `gdn_batched_apc_linearization` and does not require MTP. The current supporting
+target state is Ascend Qwen4Exp. Unsupported device, dtype, layout or overlapping
+storage declines dispatch and retains the original journal copy; kernel launch
+errors propagate. In particular, integer RoPE-position caches use the reference
+path because the kernel supports BF16/FP32 cache bits only. Tree transactions
+remain eager-only. This option changes no acceptance or target verification
+semantics. Default `false` preserves reference copies; enable it only for
+controlled device correctness and performance comparisons, since fewer copy
+calls alone do not prove a speedup.

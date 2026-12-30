@@ -3,8 +3,10 @@
 """Cache-transaction properties; toy math does not certify NPU QSA numerics."""
 
 import random
+import sys
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -113,7 +115,45 @@ class TestGeneralTreeQSA(unittest.TestCase):
                 with self.subTest(seed=seed, hnd=hnd):
                     self.check_tree(seed, hnd)
 
-    def check_tree(self, seed, hnd):
+    def test_strided_dispatch_and_declined_fallback_preserve_tree_transactions(self):
+        for supported in (False, True):
+            for hnd in (False, True):
+                calls = {"gather": 0, "scatter": 0}
+
+                def gather(cache, slots, *, row_axis, calls=calls, supported=supported):
+                    calls["gather"] += 1
+                    if not supported or cache.dtype == torch.long:
+                        return SimpleNamespace(supported=False)
+                    block = cache.shape[row_axis]
+                    safe = slots.clamp_min(0).long()
+                    values = (
+                        cache[safe // block, safe % block] if row_axis == 1 else cache[safe // block, :, safe % block]
+                    )
+                    return SimpleNamespace(supported=True, value=values.clone())
+
+                def scatter(cache, slots, values, *, row_axis, calls=calls, supported=supported):
+                    calls["scatter"] += 1
+                    if not supported or cache.dtype == torch.long:
+                        return SimpleNamespace(supported=False)
+                    valid = slots >= 0
+                    selected = slots[valid].long()
+                    block = cache.shape[row_axis]
+                    if row_axis == 1:
+                        cache[selected // block, selected % block] = values[valid]
+                    else:
+                        cache[selected // block, :, selected % block] = values[valid]
+                    return SimpleNamespace(supported=True)
+
+                wrappers = SimpleNamespace(try_gather_qsa_rows=gather, try_scatter_qsa_rows_=scatter)
+                with (
+                    self.subTest(supported=supported, hnd=hnd),
+                    patch.dict(sys.modules, {"vllm_ascend.ops.triton.qwen4_exp.qsa_row_copy": wrappers}),
+                ):
+                    self.check_tree(0, hnd, use_strided_row_copy=True)
+                self.assertGreater(calls["gather"], 0)
+                self.assertGreater(calls["scatter"], 0)
+
+    def check_tree(self, seed, hnd, *, use_strided_row_copy=False):
         rng = random.Random(seed)
         slots, requests = 8, 5
         widths = [slots, slots - 2, 1, 2, 0]
@@ -160,7 +200,7 @@ class TestGeneralTreeQSA(unittest.TestCase):
         )
         state = SimpleNamespace(mode="dflash", counts_host=(7, 5, 0, -1, -1), max_depth=slots - 1)
         layer = ToySparseQSA(initial.caches(), hnd)
-        step = _MODULE.QSAGeneralTreeStep(layer, batch, state)
+        step = _MODULE.QSAGeneralTreeStep(layer, batch, state, use_strided_row_copy=use_strided_row_copy)
         metadata = {
             "main": MainMetadata(len(logical), slots, table, torch.arange(len(logical))),
             "raw": indexer_metadata([[r + 1] for r in range(requests)], starts.tolist(), storage=16),
@@ -168,6 +208,7 @@ class TestGeneralTreeQSA(unittest.TestCase):
         }
         output = torch.empty((len(logical) + 3, 1))
         step.run(metadata, hidden, positions, output, {})
+        self.assertTrue(all(journal.rows.use_strided_row_copy == use_strided_row_copy for journal in step.journals))
         expected = torch.zeros_like(output)
 
         def path_to(request, tip):

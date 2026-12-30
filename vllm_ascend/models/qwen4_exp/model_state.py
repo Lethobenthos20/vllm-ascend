@@ -59,6 +59,7 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     supports_dflash_tree_prefix_caching = True
     supports_fused_tree_gdn = True
     supports_fused_tree_ple = True
+    supports_strided_tree_qsa_rows = True
 
     _skip_spec_cpu_length_sync: bool
     ngram_context: torch.Tensor

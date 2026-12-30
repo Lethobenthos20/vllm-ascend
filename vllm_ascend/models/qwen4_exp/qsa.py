@@ -2548,13 +2548,13 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         tree = getattr(self, "tree_state", None)
         if tree is None or getattr(batch, "is_dummy", False) or not batch.num_draft_tokens:
             return
+        from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
+
         from .tree_qsa import QSAGeneralTreeStep, QSATerminalForkStep
 
-        step = (
-            QSAGeneralTreeStep(self, batch, tree)
-            if getattr(tree, "mode", None) == "dflash"
-            else QSATerminalForkStep(self, batch, tree)
-        )
+        config = get_tree_spec_config(self.vllm_config)
+        step_cls = QSAGeneralTreeStep if getattr(tree, "mode", None) == "dflash" else QSATerminalForkStep
+        step = step_cls(self, batch, tree, use_strided_row_copy=config is not None and config.qsa_strided_row_copy)
         if not step.requests:
             return
         parallel = self.vllm_config.parallel_config

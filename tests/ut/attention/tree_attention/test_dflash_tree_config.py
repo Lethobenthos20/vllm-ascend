@@ -109,6 +109,19 @@ class DFlashTreeConfigTest(unittest.TestCase):
             ple_fused_convolution=True,
         )
 
+    def test_strided_qsa_requires_target_capability_and_strict_boolean(self):
+        flags = {"supports_dflash_tree": True}
+        self.assertFalse(MODULE.TreeSpecConfig().qsa_strided_row_copy)
+        for value in (1, "true", None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                MODULE.TreeSpecConfig(qsa_strided_row_copy=value)
+        with self.assertRaisesRegex(ValueError, "explicit target state support"):
+            self.validate(self.runtime(), flags, qsa_strided_row_copy=True)
+        flags["supports_strided_tree_qsa_rows"] = True
+        self.validate(self.runtime(), flags, qsa_strided_row_copy=True)
+        with self.assertRaisesRegex(ValueError, "eager"):
+            self.validate(self.runtime(eager=False), flags, qsa_strided_row_copy=True)
+
     def test_wrong_draft_architecture_still_fails_before_target_capability(self):
         runtime = self.runtime()
         runtime.speculative_config.draft_model_config.architectures = ["DFlashDraftModel"]

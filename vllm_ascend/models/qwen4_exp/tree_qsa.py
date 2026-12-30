@@ -114,7 +114,8 @@ class QSATerminalForkStep:
     ring does not need the previous request's open compression group.
     """
 
-    def __init__(self, layer: Any, batch: Any, tree: Any):
+    def __init__(self, layer: Any, batch: Any, tree: Any, *, use_strided_row_copy: bool = False):
+        self.use_strided_row_copy = use_strided_row_copy
         self.layer = layer
         self.batch = batch
         self.tree = tree
@@ -290,13 +291,29 @@ class QSATerminalForkStep:
         raw = metadata[layer.indexer.raw_key_cache.prefix]
         compressed = metadata[layer.indexer.compressed_key_cache.prefix]
         journals = [
-            PageRowJournal(cache, main.slot_mapping, row_axis=layer._qsa_tree_row_axis) for cache in layer.kv_cache
+            PageRowJournal(
+                cache,
+                main.slot_mapping,
+                row_axis=layer._qsa_tree_row_axis,
+                use_strided_row_copy=self.use_strided_row_copy,
+            )
+            for cache in layer.kv_cache
         ]
-        journals.append(PageRowJournal(layer.indexer.raw_key_cache.key_cache, raw.slot_mapping))
+        journals.append(
+            PageRowJournal(
+                layer.indexer.raw_key_cache.key_cache, raw.slot_mapping, use_strided_row_copy=self.use_strided_row_copy
+            )
+        )
         rope = layer.indexer.raw_key_cache.rope_position_cache
         if rope is not None:
-            journals.append(PageRowJournal(rope, raw.slot_mapping))
-        journals.append(PageRowJournal(layer.indexer.compressed_key_cache.kv_cache, compressed.slot_mapping))
+            journals.append(PageRowJournal(rope, raw.slot_mapping, use_strided_row_copy=self.use_strided_row_copy))
+        journals.append(
+            PageRowJournal(
+                layer.indexer.compressed_key_cache.kv_cache,
+                compressed.slot_mapping,
+                use_strided_row_copy=self.use_strided_row_copy,
+            )
+        )
         return journals
 
     def commit(self, path: torch.Tensor, num_sampled: torch.Tensor) -> None:
@@ -324,14 +341,14 @@ class QSATreeRowJournal:
     Allocator CoW must already make every mutable row request-private.
     """
 
-    def __init__(self, cache, slots, owners, *, row_axis=1):
+    def __init__(self, cache, slots, owners, *, row_axis=1, use_strided_row_copy: bool = False):
         valid = torch.nonzero(slots >= 0, as_tuple=False).flatten()
         slots, inverse = torch.unique(slots.index_select(0, valid), sorted=True, return_inverse=True)
         self.owners = torch.empty(slots.shape[0], dtype=torch.long, device=slots.device)
         # Duplicate destinations have the same owner by the private-tail
         # allocation contract, so this integer scatter is idempotent.
         self.owners.scatter_(0, inverse, owners.index_select(0, valid).long())
-        self.rows = PageRowJournal(cache, slots, row_axis=row_axis)
+        self.rows = PageRowJournal(cache, slots, row_axis=row_axis, use_strided_row_copy=use_strided_row_copy)
 
     def restore_nodes(self, nodes):
         self.rows.commit(nodes.index_select(0, self.owners))
@@ -356,7 +373,8 @@ class QSAGeneralTreeStep(QSATerminalForkStep):
     SpecTreeInputs producer, as for PLE/GDN tree metadata.
     """
 
-    def __init__(self, layer: Any, batch: Any, tree: Any):
+    def __init__(self, layer: Any, batch: Any, tree: Any, *, use_strided_row_copy: bool = False):
+        self.use_strided_row_copy = use_strided_row_copy
         self.layer = layer
         self.batch = batch
         self.tree = tree
@@ -395,14 +413,31 @@ class QSAGeneralTreeStep(QSATerminalForkStep):
         raw_slots = torch.where(main.slot_mapping >= 0, raw_slots, -1)
         owners = raw.token_to_req.long()
         journals = [
-            QSATreeRowJournal(cache, main.slot_mapping, owners, row_axis=layer._qsa_tree_row_axis)
+            QSATreeRowJournal(
+                cache,
+                main.slot_mapping,
+                owners,
+                row_axis=layer._qsa_tree_row_axis,
+                use_strided_row_copy=self.use_strided_row_copy,
+            )
             for cache in layer.kv_cache
         ]
-        journals.append(QSATreeRowJournal(layer.indexer.raw_key_cache.key_cache, raw_slots, owners))
+        journals.append(
+            QSATreeRowJournal(
+                layer.indexer.raw_key_cache.key_cache, raw_slots, owners, use_strided_row_copy=self.use_strided_row_copy
+            )
+        )
         rope = layer.indexer.raw_key_cache.rope_position_cache
         if rope is not None:
-            journals.append(QSATreeRowJournal(rope, raw_slots, owners))
-        journals.append(QSATreeRowJournal(layer.indexer.compressed_key_cache.kv_cache, compressed.slot_mapping, owners))
+            journals.append(QSATreeRowJournal(rope, raw_slots, owners, use_strided_row_copy=self.use_strided_row_copy))
+        journals.append(
+            QSATreeRowJournal(
+                layer.indexer.compressed_key_cache.kv_cache,
+                compressed.slot_mapping,
+                owners,
+                use_strided_row_copy=self.use_strided_row_copy,
+            )
+        )
         return journals
 
     def run(self, metadata, hidden_states, positions, output, kwargs):

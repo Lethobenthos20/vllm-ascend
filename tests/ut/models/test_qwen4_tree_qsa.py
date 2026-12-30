@@ -25,7 +25,7 @@ class MainMetadata:
     slot_mapping: torch.Tensor
 
 
-def indexer_metadata(table, starts, storage=4):
+def indexer_metadata(table, starts, storage=4, compress_ratio=4):
     from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerMetadata
 
     tokens = starts[-1]
@@ -50,7 +50,7 @@ def indexer_metadata(table, starts, storage=4):
         decode_query_len=width,
         max_seq_len=512,
         storage_block_size=storage,
-        compress_ratio=4,
+        compress_ratio=compress_ratio,
     )
 
 

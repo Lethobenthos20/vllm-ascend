@@ -30,16 +30,17 @@ class ToySparseQSA:
 
     layer_name = "main"
 
-    def __init__(self, caches, hnd):
+    def __init__(self, caches, hnd, compress_ratio=4):
         self.kv_cache = tuple(cache.clone() for cache in caches[:2])
         self.indexer = SimpleNamespace(
-            compress_ratio=4,
+            compress_ratio=compress_ratio,
             raw_key_cache=SimpleNamespace(
                 prefix="raw", key_cache=caches[2].clone(), rope_position_cache=caches[3].clone()
             ),
             compressed_key_cache=SimpleNamespace(prefix="compressed", kv_cache=caches[4].clone()),
         )
         self._qsa_tree_row_axis = 2 if hnd else 1
+        self.raw_storage = caches[2].shape[1]
 
     def caches(self):
         return (
@@ -59,6 +60,7 @@ class ToySparseQSA:
         ring = self.indexer.raw_key_cache.key_cache
         rope = self.indexer.raw_key_cache.rope_position_cache
         groups = self.indexer.compressed_key_cache.kv_cache
+        ratio = self.indexer.compress_ratio
         chunks = {}
         for i in range(hidden.shape[0]):
             owner, pos = int(raw.token_to_req[i]), int(raw.logical_positions[i])
@@ -74,40 +76,44 @@ class ToySparseQSA:
             if slot >= 0:
                 block = int(raw.block_table[owner, 0])
                 group = [
-                    chunks[(owner, p)] if (owner, p) in chunks else ring[block, p % 16, 0, 0]
-                    for p in range(pos - 3, pos + 1)
+                    chunks[(owner, p)] if (owner, p) in chunks else ring[block, p % self.raw_storage, 0, 0]
+                    for p in range(pos - ratio + 1, pos + 1)
                 ]
-                groups[slot // 32, slot % 32, 0, 0] = torch.stack(group).sum() / 4
+                groups[slot // 32, slot % 32, 0, 0] = torch.stack(group).sum() / ratio
         for i in range(hidden.shape[0]):
             slot = int(raw.slot_mapping[i])
             if slot >= 0:
-                ring[slot // 16, slot % 16, 0, 0] = hidden[i, 0]
-                rope[slot // 16, slot % 16, 0] = positions[:, i] if positions.ndim == 2 else positions[i]
+                ring[slot // self.raw_storage, slot % self.raw_storage, 0, 0] = hidden[i, 0]
+                rope[slot // self.raw_storage, slot % self.raw_storage, 0] = (
+                    positions[:, i] if positions.ndim == 2 else positions[i]
+                )
         for i in range(hidden.shape[0]):
             owner, pos = int(raw.token_to_req[i]), int(raw.logical_positions[i])
             main_sum = sum(
                 self.main_row(keys, int(main.block_table[owner, p // 128]), p % 128).sum()
                 for p in range(pos - 3, pos + 1)
             )
-            visible = (pos + 1) // 4
+            visible = (pos + 1) // ratio
             candidates = torch.stack(
                 [groups[int(compressed.block_table[owner, g // 32]), g % 32, 0, 0] for g in range(visible)]
             )
             output[i, 0] = main_sum + candidates.topk(min(2, visible)).values.sum()
 
 
-def oracle_metadata(table, request, position):
+def oracle_metadata(table, request, position, compress_ratio=4, raw_storage=16):
     main_slot = int(table[request, position // 128]) * 128 + position % 128
     main = MainMetadata(1, 1, table[request : request + 1], torch.tensor([main_slot]))
-    raw = indexer_metadata([[request + 1]], [0, 1], storage=16)
-    compressed = indexer_metadata(table[request : request + 1].tolist(), [0, 1], storage=32)
+    raw = indexer_metadata([[request + 1]], [0, 1], storage=raw_storage, compress_ratio=compress_ratio)
+    compressed = indexer_metadata(
+        table[request : request + 1].tolist(), [0, 1], storage=32, compress_ratio=compress_ratio
+    )
     for view in (raw, compressed):
         view.logical_positions = torch.tensor([position])
         view.seq_lens = torch.tensor([position + 1])
-    raw.slot_mapping = torch.tensor([(request + 1) * 16 + position % 16])
-    group = position // 4
+    raw.slot_mapping = torch.tensor([(request + 1) * raw_storage + position % raw_storage])
+    group = position // compress_ratio
     compressed.slot_mapping = torch.tensor(
-        [int(table[request, group // 32]) * 32 + group % 32 if (position + 1) % 4 == 0 else -1]
+        [int(table[request, group // 32]) * 32 + group % 32 if (position + 1) % compress_ratio == 0 else -1]
     )
     return {"main": main, "raw": raw, "compressed": compressed}
 
@@ -297,37 +303,39 @@ class TestGeneralTreeQSA(unittest.TestCase):
 
 class TestChainSegmentQSA(unittest.TestCase):
     def test_real_transaction_matches_independent_sparse_paths_and_partial_commits(self):
-        for hnd in (False, True):
-            for forced_fallback in (False, True):
-                with self.subTest(hnd=hnd, forced_fallback=forced_fallback):
-                    self.check_transaction(hnd, forced_fallback)
+        for ratio in (4, 128):
+            for hnd in (False, True):
+                for forced_fallback in (False, True):
+                    with self.subTest(ratio=ratio, hnd=hnd, forced_fallback=forced_fallback):
+                        self.check_transaction(hnd, forced_fallback, ratio)
 
-    def check_transaction(self, hnd, forced_fallback):
+    def check_transaction(self, hnd, forced_fallback, ratio):
         parents = [[-1, 0, 1, 1, 3, 0, 5, 6], [-1, 0, 1, 2, 1, 4, 5, 6]]
-        widths, roots = [8, 6], [126, 127]
+        widths, roots = [8, 6], ([126, 127] if ratio == 4 else [254, 255])
+        raw_storage = 16 if ratio == 4 else 256
         starts = np.array([0, 8, 14])
-        table = torch.tensor([[1, 2], [3, 4]])
-        shape = (5, 2, 128, 2) if hnd else (5, 128, 2, 2)
+        table = torch.tensor([[1, 2, 3], [4, 5, 6]])
+        shape = (7, 2, 128, 2) if hnd else (7, 128, 2, 2)
         caches = [
             torch.zeros(shape),
             torch.zeros(shape),
-            torch.zeros((3, 16, 1, 1)),
-            torch.zeros((3, 16, 1, 3), dtype=torch.long),
-            torch.zeros((5, 32, 1, 1)),
+            torch.zeros((3, raw_storage, 1, 1)),
+            torch.zeros((3, raw_storage, 1, 3), dtype=torch.long),
+            torch.zeros((7, 32, 1, 1)),
         ]
-        initial = ToySparseQSA(caches, hnd)
+        initial = ToySparseQSA(caches, hnd, ratio)
         for req, root in enumerate(roots):
             for pos in range(root):
                 value = req * 100 + pos / 8
                 for cache in initial.kv_cache:
                     initial.main_row(cache, int(table[req, pos // 128]), pos % 128).fill_(value)
-                initial.indexer.raw_key_cache.key_cache[req + 1, pos % 16, 0, 0] = value
-                initial.indexer.raw_key_cache.rope_position_cache[req + 1, pos % 16, 0] = torch.tensor(
+                initial.indexer.raw_key_cache.key_cache[req + 1, pos % raw_storage, 0, 0] = value
+                initial.indexer.raw_key_cache.rope_position_cache[req + 1, pos % raw_storage, 0] = torch.tensor(
                     [pos, pos + 3, pos + 7]
                 )
-            for group in range(root // 4):
+            for group in range(root // ratio):
                 initial.indexer.compressed_key_cache.kv_cache[int(table[req, group // 32]), group % 32, 0, 0] = (
-                    req * 100 + (group * 4 + 1.5) / 8
+                    req * 100 + (group * ratio + (ratio - 1) / 2) / 8
                 )
         depths = [[0] * 8 for _ in roots]
         for req in range(2):
@@ -348,10 +356,10 @@ class TestChainSegmentQSA(unittest.TestCase):
         )
         metadata = {
             "main": MainMetadata(14, 8, table, torch.arange(14)),
-            "raw": indexer_metadata([[1], [2]], starts.tolist(), storage=16),
-            "compressed": indexer_metadata(table.tolist(), starts.tolist(), storage=32),
+            "raw": indexer_metadata([[1], [2]], starts.tolist(), storage=raw_storage, compress_ratio=ratio),
+            "compressed": indexer_metadata(table.tolist(), starts.tolist(), storage=32, compress_ratio=ratio),
         }
-        layer = ToySparseQSA(initial.caches(), hnd)
+        layer = ToySparseQSA(initial.caches(), hnd, ratio)
         step = QSAChainTransaction(layer, batch, state, "validate")
         output = torch.empty((17, 1))
         capture_guard = (
@@ -387,18 +395,18 @@ class TestChainSegmentQSA(unittest.TestCase):
                     hidden[row : row + 1],
                     positions[:, row : row + 1],
                     result,
-                    oracle_metadata(table, req, logical[row]),
+                    oracle_metadata(table, req, logical[row], ratio, raw_storage),
                 )
             return result
 
         expected_output = torch.zeros_like(output)
         for req, width in enumerate(widths):
             for node in range(width):
-                oracle = ToySparseQSA(initial.caches(), hnd)
+                oracle = ToySparseQSA(initial.caches(), hnd, ratio)
                 expected_output[starts[req] + node] = execute(oracle, req, path_to(req, node))[0]
         torch.testing.assert_close(output, expected_output, rtol=0, atol=0)
         for choices in ((-1, -1), (0, 1), (2, 3), (7, 5)):
-            oracle = ToySparseQSA(initial.caches(), hnd)
+            oracle = ToySparseQSA(initial.caches(), hnd, ratio)
             accepted = torch.zeros((2, 8), dtype=torch.long)
             counts = torch.zeros(2, dtype=torch.long)
             for req, tip in enumerate(choices):
